@@ -1,7 +1,8 @@
-"""Hardened fail-closed sandbox: Docker (--user, --cap-drop, --network none) + streaming caps."""
+"""Hardened fail-closed sandbox: Docker cleanup, shared 16 KB cap, and deadlock-free stdin."""
 
 from __future__ import annotations
 
+import math
 import os
 import signal
 import subprocess
@@ -9,12 +10,14 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from typing import IO
 
 from aegis_harness.models import SandboxResult
 
 _MAX_OUTPUT_BYTES = 16 * 1024
 _READ_CHUNK_BYTES = 4096
+_DOCKER_CACHE_TTL_S = 30.0
 _SAFE_ENV_KEYS = ("PATH", "SYSTEMROOT", "WINDIR", "TMP", "TEMP", "LANG")
 
 
@@ -29,8 +32,6 @@ def _minimal_env() -> dict[str, str]:
 
 def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
     """Terminate the sandbox process and any child processes it spawned."""
-    if proc.poll() is not None:
-        return
     try:
         if os.name == "nt":
             subprocess.run(
@@ -62,7 +63,7 @@ def _run_bounded(
     cwd: str | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str, bool, bool]:
-    """Run command while enforcing output caps during streaming (never post-capture)."""
+    """Run command with async stdin writer and ONE shared 16 KB output cap across both streams."""
     creationflags = (
         int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if os.name == "nt" else 0
     )
@@ -77,15 +78,9 @@ def _run_bounded(
         creationflags=creationflags,
     )
 
-    if stdin_bytes is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_bytes)
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-
     stdout_buf = bytearray()
     stderr_buf = bytearray()
+    buf_lock = threading.Lock()
     overflow = threading.Event()
 
     def _drain(stream: IO[bytes] | None, target: bytearray) -> None:
@@ -96,20 +91,40 @@ def _run_bounded(
                 chunk = stream.read(_READ_CHUNK_BYTES)
                 if not chunk:
                     break
-                remaining = _MAX_OUTPUT_BYTES - len(target)
-                if remaining > 0:
-                    target.extend(chunk[:remaining])
-                if len(chunk) > remaining:
-                    overflow.set()
-                    _kill_process_tree(proc)
-                    break
+                with buf_lock:
+                    used = len(stdout_buf) + len(stderr_buf)
+                    remaining = max(0, _MAX_OUTPUT_BYTES - used)
+                    if remaining > 0:
+                        target.extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        overflow.set()
+                        _kill_process_tree(proc)
+                        break
         finally:
             stream.close()
+
+    def _feed_stdin() -> None:
+        if stdin_bytes is None or proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(stdin_bytes)
+            proc.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
 
     t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_buf), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_buf), daemon=True)
     t_out.start()
     t_err.start()
+    t_in: threading.Thread | None = None
+    if stdin_bytes is not None:
+        t_in = threading.Thread(target=_feed_stdin, daemon=True)
+        t_in.start()
 
     timed_out = False
     try:
@@ -124,12 +139,15 @@ def _run_bounded(
 
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
+    if t_in is not None:
+        t_in.join(timeout=1.0)
 
     truncated = overflow.is_set()
     stdout_txt = stdout_buf.decode("utf-8", errors="replace")
     stderr_txt = stderr_buf.decode("utf-8", errors="replace")
     if truncated:
-        stderr_txt = (stderr_txt + "\nOutput exceeded 16 KB limit; process killed.").strip()
+        marker = "\n[output exceeded 16 KB combined limit; process killed]"
+        stderr_txt = (stderr_txt + marker).strip()
     if timed_out:
         stderr_txt = (stderr_txt + "\nExecution timed out.").strip()
     exit_code = -1 if (timed_out or truncated) else int(proc.returncode or 0)
@@ -142,10 +160,15 @@ class SandboxExecutor:
     def __init__(self, *, docker_image: str = "python:3.12-slim") -> None:
         self.docker_image = docker_image
         self._docker_available: bool | None = None
+        self._docker_checked_at: float = 0.0
 
     def docker_available(self) -> bool:
-        """Probe Docker daemon availability once and cache the result."""
-        if self._docker_available is not None:
+        """Probe Docker daemon availability with a short TTL cache."""
+        now = time.monotonic()
+        if (
+            self._docker_available is not None
+            and (now - self._docker_checked_at) < _DOCKER_CACHE_TTL_S
+        ):
             return self._docker_available
         try:
             proc = subprocess.run(
@@ -158,6 +181,7 @@ class SandboxExecutor:
             self._docker_available = proc.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             self._docker_available = False
+        self._docker_checked_at = now
         return self._docker_available
 
     def run_python(
@@ -172,8 +196,10 @@ class SandboxExecutor:
         """Run Python in hardened Docker, or fail closed unless allow_unsafe_subprocess=True."""
         if not code.strip():
             raise ValueError("Sandbox code must not be empty.")
-        if timeout_seconds <= 0.0:
-            raise ValueError("timeout_seconds must be positive.")
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0.0:
+            raise ValueError("timeout_seconds must be a finite positive number.")
+        if memory_mb <= 0:
+            raise ValueError("memory_mb must be positive.")
 
         if prefer_docker and self.docker_available():
             return self._run_docker(code, timeout_seconds=timeout_seconds, memory_mb=memory_mb)
@@ -188,14 +214,18 @@ class SandboxExecutor:
         self, code: str, *, timeout_seconds: float, memory_mb: int
     ) -> SandboxResult:
         t0 = time.perf_counter()
+        container_name = f"aegis-sbx-{uuid.uuid4().hex[:12]}"
         cmd = [
             "docker",
             "run",
+            "--name",
+            container_name,
             "--rm",
             "--user",
             "65534:65534",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges:true",
+            "--ipc=none",
             "--network",
             "none",
             "--read-only",
@@ -203,21 +233,37 @@ class SandboxExecutor:
             "/tmp:rw,noexec,nosuid,size=16m",
             "--memory",
             f"{memory_mb}m",
+            "--memory-swap",
+            f"{memory_mb}m",
             "--cpus",
             "0.5",
             "--pids-limit",
             "64",
+            "--ulimit",
+            "nofile=64:64",
             "-i",
             self.docker_image,
             "python",
             "-I",
             "-",
         ]
-        exit_code, stdout, stderr, timed_out, truncated = _run_bounded(
-            cmd,
-            timeout_seconds=timeout_seconds,
-            stdin_bytes=code.encode("utf-8"),
-        )
+        try:
+            exit_code, stdout, stderr, timed_out, truncated = _run_bounded(
+                cmd,
+                timeout_seconds=timeout_seconds,
+                stdin_bytes=code.encode("utf-8"),
+            )
+        finally:
+            # Guarantee no orphaned container survives timeout or output overflow.
+            try:
+                subprocess.run(
+                    ["docker", "rm", "-f", container_name],
+                    capture_output=True,
+                    timeout=5.0,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         return SandboxResult(
             backend="docker",
             exit_code=exit_code,
@@ -232,7 +278,9 @@ class SandboxExecutor:
         # shortcut: dev-only subprocess fallback isolates env/cwd/timeout/output only — NOT OS,
         # filesystem, or network access. Never enable for untrusted code.
         t0 = time.perf_counter()
-        with tempfile.TemporaryDirectory(prefix="aegis-sbx-") as tmp_dir:
+        with tempfile.TemporaryDirectory(
+            prefix="aegis-sbx-", ignore_cleanup_errors=True
+        ) as tmp_dir:
             exit_code, stdout, stderr, timed_out, truncated = _run_bounded(
                 [sys.executable, "-I", "-c", code],
                 timeout_seconds=timeout_seconds,

@@ -1,10 +1,12 @@
-"""Hardened state-machine agent harness with pre-exec budgets, atomic checkpoints, and VERIFY."""
+"""Hardened durable harness: action intents, per-run locks, server CostPolicy, strict VERIFY."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
+import re
 import time
 from typing import Any, Protocol
 
@@ -15,13 +17,19 @@ from aegis_harness.hitl import HITLPolicy
 from aegis_harness.mcp_bridge import MCPBridge
 from aegis_harness.models import (
     A2ATaskRequest,
+    ActionIntent,
     AgentRun,
+    CostPolicy,
     PendingApproval,
     PlannedAction,
+    RunStatus,
     StepEvent,
 )
 from aegis_harness.sandbox import SandboxExecutor
 from aegis_harness.state import CheckpointStore
+
+_INLINE_CITE_RE = re.compile(r"\[([A-Za-z0-9][A-Za-z0-9_.:/-]{1,80})\]")
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 
 class Planner(Protocol):
@@ -37,10 +45,10 @@ def _idempotency_key(run: AgentRun, action: PlannedAction) -> str:
 
 
 def _extract_retrieved_citations(run: AgentRun) -> set[str]:
-    """Collect citation ids explicitly returned by prior mcp/tool execution outputs."""
+    """Collect citation ids ONLY from verified mcp tool_exec JSON payloads (not arbitrary echo)."""
     known: set[str] = set()
     for ev in run.events:
-        if ev.event_kind != "tool_exec" or ev.action_type not in {"mcp", "tool"}:
+        if ev.event_kind != "tool_exec" or ev.action_type != "mcp":
             continue
         try:
             payload = json.loads(ev.output)
@@ -49,7 +57,7 @@ def _extract_retrieved_citations(run: AgentRun) -> set[str]:
         if isinstance(payload, dict):
             raw_cites = payload.get("citations")
             if isinstance(raw_cites, list):
-                known.update(str(c) for c in raw_cites)
+                known.update(str(c) for c in raw_cites if str(c).strip())
             blocks = payload.get("blocks")
             if isinstance(blocks, list):
                 for b in blocks:
@@ -148,8 +156,8 @@ class OpenAICompatPlanner:
         prompt = (
             "Propose ONE action as strict JSON matching PlannedAction "
             "(action_type in tool|sandbox|mcp|a2a|finish, target, arguments, thought, "
-            "final_answer, citations, estimated_cost_usd).\n"
-            "Proposals are validated and authorized by the runtime policy engine.\n"
+            "final_answer, citations).\n"
+            "Proposals are validated, priced, and authorized by the runtime policy engine.\n"
             f"Remaining budget USD: {remaining}\n"
             f"Task: {run.prompt}\nHistory: {json.dumps(history_summary)}"
         )
@@ -168,17 +176,30 @@ class OpenAICompatPlanner:
             )
             resp.raise_for_status()
             body = resp.json()
-            content = str(body["choices"][0]["message"]["content"])
+            choices = body.get("choices") or []
+            if not choices:
+                raise ValueError("Planner response contained no choices.")
+            raw_content = choices[0].get("message", {}).get("content")
+            if not isinstance(raw_content, str):
+                raise ValueError("Planner message content must be a JSON string.")
+            cleaned = raw_content.strip()
+            fence = _JSON_FENCE_RE.match(cleaned)
+            if fence:
+                cleaned = str(fence.group(1)).strip()
             usage = body.get("usage") or {}
-        action = PlannedAction.model_validate_json(content)
+        action_data = json.loads(cleaned)
+        if not isinstance(action_data, dict):
+            raise ValueError("Planner JSON must be an object.")
         if isinstance(usage, dict):
-            action.prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
-            action.completion_tokens = int(usage.get("completion_tokens", 0) or 0)
-        return action
+            pt = usage.get("prompt_tokens", 0)
+            ct = usage.get("completion_tokens", 0)
+            action_data["prompt_tokens"] = max(0, int(pt)) if isinstance(pt, int | float) else 0
+            action_data["completion_tokens"] = max(0, int(ct)) if isinstance(ct, int | float) else 0
+        return PlannedAction.model_validate(action_data)
 
 
 class AgentHarness:
-    """Durable runtime coordinating policy checks, HITL, sandbox, MCP, A2A, and VERIFY."""
+    """Durable runtime with action intents, per-run locks, server CostPolicy, and VERIFY."""
 
     def __init__(
         self,
@@ -190,6 +211,7 @@ class AgentHarness:
         a2a_delegate: AgentDelegate | None = None,
         sandbox: SandboxExecutor | None = None,
         hitl_policy: HITLPolicy | None = None,
+        cost_policy: CostPolicy | None = None,
         allow_unsafe_subprocess: bool = False,
         allow_policy_bypass: bool = False,
     ) -> None:
@@ -204,8 +226,17 @@ class AgentHarness:
             self.delegate = None
         self.sandbox = sandbox or SandboxExecutor()
         self.hitl = hitl_policy or HITLPolicy()
+        self.cost_policy = cost_policy or CostPolicy()
         self.allow_unsafe_subprocess = allow_unsafe_subprocess
         self._allow_policy_bypass = allow_policy_bypass
+        self._run_locks: dict[str, asyncio.Lock] = {}
+
+    def _lock_for(self, run_id: str) -> asyncio.Lock:
+        lock = self._run_locks.get(run_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._run_locks[run_id] = lock
+        return lock
 
     async def start_run(
         self,
@@ -223,7 +254,8 @@ class AgentHarness:
             budget_usd=budget_usd,
         )
         self.store.save_run(run)
-        return await self._drive(run)
+        async with self._lock_for(run.run_id):
+            return await self._drive(run)
 
     async def resume_run(
         self,
@@ -233,65 +265,138 @@ class AgentHarness:
         reviewer_note: str = "",
         retry_failed: bool = False,
     ) -> AgentRun:
-        """Resume a paused (HITL_WAIT) or explicitly retried crashed run from checkpoint."""
-        run = self.store.get_run(run_id)
-        if run is None:
-            raise KeyError(f"Unknown run_id: {run_id!r}")
-        if run.status == "DONE" or (run.status == "FAILED" and not retry_failed):
-            return run
-        if run.status == "FAILED" and retry_failed:
-            run.error = None
-
-        if run.status == "HITL_WAIT" and run.pending_approval is not None:
-            if approve is None:
+        """Recover/resume a run with per-run lock, DB CAS, and durable action-intent recovery."""
+        async with self._lock_for(run_id):
+            run = self.store.get_run(run_id)
+            if run is None:
+                raise KeyError(f"Unknown run_id: {run_id!r}")
+            if run.status == "DONE" or (run.status == "FAILED" and not retry_failed):
                 return run
-            approval = run.pending_approval
-            approval.reviewer_note = reviewer_note
-            if not approve:
-                approval.status = "denied"
-                run.status = "FAILED"
-                run.error = f"Denied by operator: {reviewer_note or approval.reason}"
-                ev = StepEvent(
+            if run.status == "FAILED" and retry_failed:
+                run.error = None
+
+            # 1. Explicit HITL_WAIT approval/denial using atomic DB CAS.
+            if run.status == "HITL_WAIT" and run.pending_approval is not None:
+                if approve is None:
+                    return run
+                claimed = self.store.claim_hitl_approval(run_id)
+                if claimed is None:
+                    raise RuntimeError(f"Approval for run {run_id!r} was already processed.")
+                run, approval = claimed
+                active_intent = self.store.get_active_intent(run_id)
+                approval.reviewer_note = reviewer_note
+
+                if not approve:
+                    approval.status = "denied"
+                    run.status = "FAILED"
+                    run.error = f"Denied by operator: {reviewer_note or approval.reason}"
+                    run.pending_approval = approval
+                    if active_intent is not None:
+                        active_intent.lifecycle = "FAILED"
+                        active_intent.error = run.error
+                    ev = StepEvent(
+                        step_index=run.current_step,
+                        state="FAILED",
+                        event_kind="approval_decision",
+                        action_type=approval.action.action_type,
+                        target=approval.action.target,
+                        arguments=approval.action.arguments,
+                        error=run.error,
+                    )
+                    self.store.commit_step(run, ev, active_intent)
+                    return run
+
+                # Atomically commit APPROVED intent + ACT state + approval_decision BEFORE dispatch.
+                approval.status = "approved"
+                approved_action = approval.action
+                if active_intent is None:
+                    active_intent = ActionIntent(
+                        run_id=run.run_id,
+                        step_index=run.current_step,
+                        action=approved_action,
+                        idempotency_key=_idempotency_key(run, approved_action),
+                        lifecycle="APPROVED",
+                        reserved_cost_usd=self.cost_policy.reserve_usd(approved_action),
+                    )
+                else:
+                    active_intent.lifecycle = "APPROVED"
+                dec_ev = StepEvent(
                     step_index=run.current_step,
-                    state="FAILED",
+                    state="ACT",
                     event_kind="approval_decision",
-                    action_type=approval.action.action_type,
-                    target=approval.action.target,
-                    arguments=approval.action.arguments,
-                    error=run.error,
+                    action_type=approved_action.action_type,
+                    target=approved_action.target,
+                    arguments=approved_action.arguments,
+                    idempotency_key=active_intent.idempotency_key,
+                    output=f"Approved by operator: {reviewer_note or 'confirmed'}",
                 )
-                run.pending_approval = approval
-                self.store.commit_step(run, ev)
-                return run
+                self.store.commit_step(run, dec_ev, active_intent)
+                await self._execute_intent(run, active_intent)
+                if run.status in {"DONE", "FAILED"}:
+                    return run
+                return await self._drive(run)
 
-            # Record explicit human approval before executing the approved action.
-            approval.status = "approved"
-            approved_action = approval.action
-            run.pending_approval = None
-            dec_ev = StepEvent(
-                step_index=run.current_step,
-                state="ACT",
-                event_kind="approval_decision",
-                action_type=approved_action.action_type,
-                target=approved_action.target,
-                arguments=approved_action.arguments,
-                output=f"Approved by operator: {reviewer_note or 'confirmed'}",
-            )
-            self.store.commit_step(run, dec_ev)
+            # 2. Recover any in-flight durable action intent after a crash.
+            intent = self.store.get_active_intent(run_id)
+            if intent is not None:
+                if intent.lifecycle == "APPROVED":
+                    # Crash after approval decision, before execution started -> safe to execute.
+                    await self._execute_intent(run, intent)
+                    if run.status in {"DONE", "FAILED"}:
+                        return run
+                    return await self._drive(run)
+                if intent.lifecycle == "EXECUTED":
+                    # Crash after execution, before VERIFY -> verify without re-running the tool!
+                    await self._verify_and_finalize(run, intent, intent.output, intent.error)
+                    if run.status in {"DONE", "FAILED"}:
+                        return run
+                    return await self._drive(run)
+                if intent.lifecycle in {"EXECUTING", "UNKNOWN"}:
+                    # Side effect outcome is uncertain -> NEVER silently re-execute.
+                    intent.lifecycle = "UNKNOWN"
+                    reason = (
+                        f"In-flight action {intent.action.action_type}:{intent.action.target} "
+                        f"(key={intent.idempotency_key}) interrupted during EXECUTING; "
+                        "outcome UNKNOWN — operator reconciliation required."
+                    )
+                    run.status = "HITL_WAIT"
+                    run.pending_approval = PendingApproval(
+                        run_id=run.run_id,
+                        step_index=intent.step_index,
+                        action=intent.action,
+                        reason=reason,
+                    )
+                    ev = StepEvent(
+                        step_index=intent.step_index,
+                        state="HITL_WAIT",
+                        event_kind="approval_request",
+                        action_type=intent.action.action_type,
+                        target=intent.action.target,
+                        idempotency_key=intent.idempotency_key,
+                        output=reason,
+                    )
+                    self.store.commit_step(run, ev, intent)
+                    return run
 
-            await self._execute_action(run, approved_action)
-            # Stop immediately if the approved action ended DONE or FAILED (do not overwrite).
-            if run.status in {"DONE", "FAILED"}:
-                return run
+            run.status = "PLAN"
+            self.store.save_run(run)
+            return await self._drive(run)
 
-        run.status = "PLAN"
-        self.store.save_run(run)
-        return await self._drive(run)
-
-    async def replay_from_step(self, source_run_id: str, from_step: int) -> AgentRun:
-        """Fork an existing run at from_step and replay forward (always honors HITLPolicy)."""
+    async def replay_from_step(
+        self,
+        source_run_id: str,
+        from_step: int,
+        *,
+        mode: str = "recorded",
+    ) -> AgentRun:
+        """Replay a run in 'recorded' mode (zero side effects) or 'fork' mode (HITL-gated)."""
+        if mode == "recorded":
+            return self.store.create_recorded_replay(source_run_id, from_step)
+        if mode != "fork":
+            raise ValueError(f"Invalid replay mode {mode!r}; expected 'recorded' or 'fork'.")
         forked = self.store.fork_run(source_run_id, from_step)
-        return await self._drive(forked)
+        async with self._lock_for(forked.run_id):
+            return await self._drive(forked)
 
     async def _drive(self, run: AgentRun) -> AgentRun:
         while run.status not in {"DONE", "FAILED", "HITL_WAIT"}:
@@ -318,9 +423,10 @@ class AgentHarness:
                 self.store.commit_step(run, ev)
                 return run
 
-            # Pre-execution budget check: reserve estimated cost BEFORE running any side effect.
-            if run.spent_usd + action.estimated_cost_usd > run.budget_usd:
-                projected = run.spent_usd + action.estimated_cost_usd
+            # Authoritative server-side budget reservation (never trusts LLM estimated_cost_usd=0).
+            reserved = self.cost_policy.reserve_usd(action)
+            if run.spent_usd + reserved > run.budget_usd:
+                projected = run.spent_usd + reserved
                 run.status = "FAILED"
                 run.error = (
                     f"Budget exceeded before execution: "
@@ -337,9 +443,20 @@ class AgentHarness:
                 self.store.commit_step(run, ev)
                 return run
 
+            intent = ActionIntent(
+                run_id=run.run_id,
+                step_index=run.current_step,
+                action=action,
+                idempotency_key=_idempotency_key(run, action),
+                lifecycle="PREPARED",
+                reserved_cost_usd=reserved,
+            )
+
             # Policy evaluation & HITL pause (bypass disabled by default).
             if not self._allow_policy_bypass:
-                pause_reason = self.hitl.evaluate(action, run.spent_usd)
+                pause_reason = self.hitl.evaluate(
+                    action, run.spent_usd, reserved_cost_usd=reserved
+                )
                 if pause_reason is not None:
                     run.status = "HITL_WAIT"
                     run.pending_approval = PendingApproval(
@@ -355,45 +472,65 @@ class AgentHarness:
                         action_type=action.action_type,
                         target=action.target,
                         arguments=action.arguments,
+                        idempotency_key=intent.idempotency_key,
                         output=f"Paused for HITL approval: {pause_reason}",
                     )
-                    self.store.commit_step(run, ev)
+                    self.store.commit_step(run, ev, intent)
                     return run
 
-            await self._execute_action(run, action)
+            self.store.save_intent(intent)
+            await self._execute_intent(run, intent)
 
         return run
 
     def _verify_action(
-        self, run: AgentRun, action: PlannedAction, output: str, error: str | None
+        self,
+        run: AgentRun,
+        action: PlannedAction,
+        raw_output: str,
+        error: str | None,
     ) -> tuple[bool, str]:
-        """Deterministic VERIFY gate executed after every action."""
+        """Deterministic VERIFY gate checking raw outputs and strict citation grounding."""
         if error is not None:
             return False, f"Action failed: {error}"
         if action.action_type == "finish":
             if not action.final_answer.strip():
                 return False, "Final answer is empty."
             known = _extract_retrieved_citations(run)
-            if known and action.citations:
-                fabricated = sorted(set(action.citations) - known)
+            inline = set(_INLINE_CITE_RE.findall(action.final_answer))
+            cited = set(action.citations) | inline
+            # Close all 5 citation loopholes:
+            # (1) Any citation when 0 sources exist fails.
+            # (2) Any inline or declared citation not in `known` fails.
+            # (3) Empty citations when retrieved sources exist fails.
+            if cited:
+                fabricated = sorted(cited - known)
                 if fabricated:
                     return False, f"Fabricated citation(s) not in retrieved sources: {fabricated}"
-            return True, f"Verified completion ({len(action.citations)} citation(s) checked)."
-        if not output.strip():
-            return False, f"Empty output from {action.action_type}:{action.target}."
+            elif known:
+                return False, "Missing citations despite retrieved MCP sources."
+            return True, f"Verified completion ({len(cited)} citation(s) grounded)."
+        if not raw_output.strip():
+            return False, f"Empty raw output from {action.action_type}:{action.target}."
         return True, f"Verified {action.action_type}:{action.target} produced non-empty output."
 
-    async def _execute_action(self, run: AgentRun, action: PlannedAction) -> None:
+    async def _execute_intent(self, run: AgentRun, intent: ActionIntent) -> None:
+        action = intent.action
+        intent.lifecycle = "EXECUTING"
         run.status = "ACT"
-        self.store.save_run(run)
-        idem_key = _idempotency_key(run, action)
+        self.store.commit_step(run, intent=intent)
+
         t0 = time.perf_counter()
-        output = ""
+        raw_output = ""
+        display_output = ""
         error: str | None = None
 
         try:
             if action.action_type in {"mcp", "tool"}:
-                output = self.mcp.call_local(action.target, action.arguments)
+                raw_output = await asyncio.to_thread(
+                    self.mcp.call_local, action.target, action.arguments
+                )
+                display_output = raw_output
             elif action.action_type == "a2a":
                 if self.delegate is None:
                     raise RuntimeError("A2A delegate is not configured.")
@@ -405,30 +542,38 @@ class AgentHarness:
                 )
                 if task.state != "completed":
                     raise RuntimeError(task.error or f"A2A task ended in {task.state}")
-                output = f"[{task.task_id}:{task.state}] {task.artifact}"
+                raw_output = task.artifact
+                display_output = f"[{task.task_id}:{task.state}] {raw_output}"
             elif action.action_type == "sandbox":
                 code = str(action.arguments.get("code", ""))
-                sbx = self.sandbox.run_python(
+                sbx = await asyncio.to_thread(
+                    self.sandbox.run_python,
                     code,
                     prefer_docker=True,
                     allow_unsafe_subprocess=self.allow_unsafe_subprocess,
                 )
-                output = f"[{sbx.backend} exit={sbx.exit_code}] {sbx.stdout.strip()}"
+                raw_output = sbx.stdout.strip()
+                display_output = f"[{sbx.backend} exit={sbx.exit_code}] {raw_output}"
                 if sbx.exit_code != 0 or sbx.timed_out or sbx.truncated:
                     error = sbx.stderr.strip() or f"Sandbox exit {sbx.exit_code}"
             elif action.action_type == "finish":
-                output = action.final_answer
+                raw_output = action.final_answer
+                display_output = action.final_answer
             else:
                 raise ValueError(f"Unsupported action_type: {action.action_type!r}")
         except Exception as exc:
             error = str(exc)
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        measured_tokens = action.prompt_tokens + action.completion_tokens
-        tokens = measured_tokens if measured_tokens > 0 else max(20, len(output) // 4 + 24)
+        p_tok = action.prompt_tokens
+        c_tok = action.completion_tokens
+        total_tok = p_tok + c_tok
+        actual_cost = self.cost_policy.actual_usd(action, p_tok, c_tok)
+        run.spent_usd = round(run.spent_usd + actual_cost, 6)
+        run.total_tokens += total_tok
 
         exec_event = StepEvent(
-            step_index=run.current_step,
+            step_index=intent.step_index,
             state="FAILED" if error is not None else "ACT",
             event_kind="error" if error is not None else (
                 "completion" if action.action_type == "finish" else "tool_exec"
@@ -436,54 +581,69 @@ class AgentHarness:
             action_type=action.action_type,
             target=action.target,
             arguments=action.arguments,
-            output=output,
+            output=display_output,
             error=error,
-            idempotency_key=idem_key,
-            tokens=tokens,
-            cost_usd=action.estimated_cost_usd,
+            idempotency_key=intent.idempotency_key,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            tokens=total_tok,
+            cost_usd=actual_cost,
             latency_ms=latency_ms,
         )
-        run.spent_usd = round(run.spent_usd + action.estimated_cost_usd, 6)
-        run.total_tokens += tokens
 
         if error is not None:
+            intent.lifecycle = "FAILED"
+            intent.error = error
             run.status = "FAILED"
             run.error = error
-            # Do NOT increment current_step on failure so state identifies the exact failed step.
-            self.store.commit_step(run, exec_event)
+            self.store.commit_step(run, exec_event, intent)
             return
 
-        # Persist execution atomically before running deterministic VERIFY stage.
+        # Persist EXECUTED intent + event atomically before running VERIFY.
+        intent.lifecycle = "EXECUTED"
+        intent.output = raw_output
         run.status = "VERIFY"
-        self.store.commit_step(run, exec_event)
+        self.store.commit_step(run, exec_event, intent)
+        await self._verify_and_finalize(run, intent, raw_output, None)
 
-        ok, reason = self._verify_action(run, action, output, error)
-        v_state: str = (
+    async def _verify_and_finalize(
+        self,
+        run: AgentRun,
+        intent: ActionIntent,
+        raw_output: str,
+        error: str | None,
+    ) -> None:
+        action = intent.action
+        ok, reason = self._verify_action(run, action, raw_output, error)
+        v_state: RunStatus = (
             "DONE"
             if (ok and action.action_type == "finish")
             else ("VERIFY" if ok else "FAILED")
         )
         verify_ev = StepEvent(
-            step_index=run.current_step,
-            state=v_state,  # type: ignore[arg-type]
+            step_index=intent.step_index,
+            state=v_state,
             event_kind="verification",
             action_type=action.action_type,
             target=action.target,
             output=reason,
             error=None if ok else reason,
-            idempotency_key=idem_key,
+            idempotency_key=intent.idempotency_key,
         )
         if not ok:
+            intent.lifecycle = "FAILED"
+            intent.error = reason
             run.status = "FAILED"
             run.error = f"Verification failed: {reason}"
-            self.store.commit_step(run, verify_ev)
+            self.store.commit_step(run, verify_ev, intent)
             return
 
-        run.current_step += 1
+        intent.lifecycle = "VERIFIED"
+        run.current_step = intent.step_index + 1
         if action.action_type == "finish":
             run.final_answer = action.final_answer
             run.citations = list(action.citations)
             run.status = "DONE"
         else:
             run.status = "VERIFY"
-        self.store.commit_step(run, verify_ev)
+        self.store.commit_step(run, verify_ev, intent)

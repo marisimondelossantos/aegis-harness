@@ -38,7 +38,7 @@
 <body>
   <header>
     <h1>Aegis Trace &amp; Replay Observatory</h1>
-    <span class="muted">v0.2.0 · HITL-enforced · Atomic SQLite · MCP + A2A</span>
+    <span class="muted">v0.3.0 · Action Intents · Recorded/Fork Replay · MCP + A2A</span>
   </header>
   <main>
     <aside>
@@ -70,6 +70,10 @@
       load();
     });
 
+    function showError(err) {
+      const detail = document.getElementById('detail');
+      detail.prepend(el('pre', { style: 'color:var(--bad);border-color:var(--bad)' }, String(err)));
+    }
     function authHeaders(extra) {
       const h = Object.assign({}, extra || {});
       const tok = tokenEl.value.trim();
@@ -80,7 +84,7 @@
       const options = Object.assign({}, opts || {});
       options.headers = authHeaders(options.headers);
       const r = await fetch(url, options);
-      if (!r.ok) throw new Error(await r.text());
+      if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
       return r.json();
     }
     function el(tag, attrs, text) {
@@ -138,7 +142,7 @@
       titleWrap.appendChild(el('strong', { style: 'font-size:16px' }, r.run_id + ' '));
       titleWrap.appendChild(el('span', { class: 'badge ' + r.status }, r.status));
       if (r.parent_run_id) {
-        titleWrap.appendChild(el('span', { class: 'muted' }, ' · forked from ' + r.parent_run_id + '@' + r.forked_from_step));
+        titleWrap.appendChild(el('span', { class: 'muted' }, ' · replayed from ' + r.parent_run_id + '@' + r.forked_from_step));
       }
       titleWrap.appendChild(el('div', { class: 'muted' }, r.prompt));
       head.appendChild(titleWrap);
@@ -171,7 +175,8 @@
         row.appendChild(left);
         const right = el('div', { class: 'row' });
         right.appendChild(el('span', { class: 'muted' }, e.tokens + ' tok · $' + e.cost_usd.toFixed(4) + ' · ' + e.latency_ms.toFixed(1) + ' ms'));
-        right.appendChild(el('button', { 'data-action': 'replay', 'data-run-id': r.run_id, 'data-step': e.step_index }, 'Replay from ' + e.step_index));
+        right.appendChild(el('button', { 'data-action': 'replay-recorded', 'data-run-id': r.run_id, 'data-step': e.step_index }, 'Replay (Recorded)'));
+        right.appendChild(el('button', { 'data-action': 'replay-fork', 'data-run-id': r.run_id, 'data-step': e.step_index }, 'Fork & Re-run'));
         row.appendChild(right);
         p.appendChild(row);
         if (e.output) p.appendChild(el('pre', {}, e.output));
@@ -182,15 +187,19 @@
     }
 
     document.getElementById('start-btn').addEventListener('click', async () => {
-      const prompt = document.getElementById('prompt').value.trim();
-      if (!prompt) return;
-      const run = await api('/api/runs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt }),
-      });
-      selectedId = run.run_id;
-      await load();
+      try {
+        const prompt = document.getElementById('prompt').value.trim();
+        if (!prompt) return;
+        const run = await api('/api/runs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt }),
+        });
+        selectedId = run.run_id;
+        await load();
+      } catch (err) {
+        showError(err);
+      }
     });
 
     document.body.addEventListener('click', async (ev) => {
@@ -198,34 +207,39 @@
       if (!target) return;
       const action = target.getAttribute('data-action');
       const runId = target.getAttribute('data-run-id');
-      if (action === 'select' && runId) {
-        selectedId = runId;
-        await load();
-      } else if ((action === 'approve' || action === 'deny') && runId) {
-        await api('/api/runs/' + encodeURIComponent(runId) + '/approve', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ approve: action === 'approve', note: 'Reviewed in Observatory UI' }),
-        });
-        await load();
-      } else if (action === 'replay' && runId) {
-        const step = Number(target.getAttribute('data-step') || '0');
-        const child = await api('/api/runs/' + encodeURIComponent(runId) + '/replay', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ from_step: step }),
-        });
-        selectedId = child.run_id;
-        await load();
-      } else if (action === 'traceval' && runId) {
-        const tv = await api('/api/runs/' + encodeURIComponent(runId) + '/traceval');
-        const box = document.getElementById('tv-box');
-        if (box) {
-          const panel = el('div', { class: 'panel' });
-          panel.appendChild(el('strong', {}, 'traceval Trajectory Export (tool_exec only)'));
-          panel.appendChild(el('pre', {}, JSON.stringify(tv, null, 2)));
-          box.replaceChildren(panel);
+      try {
+        if (action === 'select' && runId) {
+          selectedId = runId;
+          await load();
+        } else if ((action === 'approve' || action === 'deny') && runId) {
+          await api('/api/runs/' + encodeURIComponent(runId) + '/approve', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ approve: action === 'approve', note: 'Reviewed in Observatory UI' }),
+          });
+          await load();
+        } else if ((action === 'replay-recorded' || action === 'replay-fork') && runId) {
+          const step = Number(target.getAttribute('data-step') || '0');
+          const mode = action === 'replay-recorded' ? 'recorded' : 'fork';
+          const child = await api('/api/runs/' + encodeURIComponent(runId) + '/replay', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ from_step: step, mode }),
+          });
+          selectedId = child.run_id;
+          await load();
+        } else if (action === 'traceval' && runId) {
+          const tv = await api('/api/runs/' + encodeURIComponent(runId) + '/traceval');
+          const box = document.getElementById('tv-box');
+          if (box) {
+            const panel = el('div', { class: 'panel' });
+            panel.appendChild(el('strong', {}, 'traceval Trajectory Export (split tokens + redacted)'));
+            panel.appendChild(el('pre', {}, JSON.stringify(tv, null, 2)));
+            box.replaceChildren(panel);
+          }
         }
+      } catch (err) {
+        showError(err);
       }
     });
 

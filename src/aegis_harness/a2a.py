@@ -1,8 +1,10 @@
-"""A2A discovery card, task lifecycle service, HTTP client, and AgentDelegate abstraction."""
+"""A2A discovery card, conflict-safe task service, escaped client, and async polling delegate."""
 
 from __future__ import annotations
 
+import asyncio
 import time
+import urllib.parse
 import uuid
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -24,16 +26,16 @@ class AgentDelegate(Protocol):
 def _skill_summarize(prompt: str, metadata: dict[str, Any]) -> str:
     del metadata
     condensed = " ".join(prompt.split())[:180]
-    return f"[specialist:summarize_evidence] Verified summary: {condensed}"
+    return f"[specialist:summarize_evidence] Demo summary: {condensed}"
 
 
 def _skill_code_audit(prompt: str, metadata: dict[str, Any]) -> str:
     del metadata
     flags: list[str] = []
     lower = prompt.lower()
-    if "eval(" in lower or "exec(" in lower:
+    if "eval(" in lower or "exec(" in lower or "eval (" in lower:
         flags.append("dynamic-eval")
-    if "shell=true" in lower:
+    if "shell=true" in lower or "shell = true" in lower:
         flags.append("shell-injection-risk")
     if "sk-" in lower or "api_key" in lower:
         flags.append("secret-exposure")
@@ -43,7 +45,7 @@ def _skill_code_audit(prompt: str, metadata: dict[str, Any]) -> str:
 
 def _skill_verify_math(prompt: str, metadata: dict[str, Any]) -> str:
     del metadata
-    return f"[specialist:verify_math] Checked claim: {prompt[:120]}"
+    return f"[specialist:verify_math] Placeholder check: {prompt[:120]}"
 
 
 class A2AService:
@@ -61,15 +63,20 @@ class A2AService:
 
     def register_skill(self, skill_id: str, description: str, fn: SkillFn) -> None:
         self._skills[skill_id] = fn
-        if not any(s.id == skill_id for s in self.card.skills):
-            self.card.skills.append(AgentSkill(id=skill_id, name=skill_id, description=description))
+        for skill in self.card.skills:
+            if skill.id == skill_id:
+                skill.description = description
+                return
+        self.card.skills.append(AgentSkill(id=skill_id, name=skill_id, description=description))
 
     def get_card(self) -> AgentCard:
         return self.card
 
     def submit_task(self, request: A2ATaskRequest) -> A2ATask:
-        # shortcut: synchronous in-process placeholder skills; move to async worker queue for
-        # long-running remote tasks & true mid-flight cancellation.
+        # Reject caller-supplied task_id collisions so existing records are never overwritten.
+        if request.task_id and self.store.get_a2a_task(request.task_id) is not None:
+            raise ValueError(f"A2A task_id already exists: {request.task_id!r}")
+
         now = time.time()
         task = A2ATask(
             task_id=request.task_id or f"a2a-{uuid.uuid4().hex[:10]}",
@@ -110,10 +117,11 @@ class A2AService:
         task = self.store.get_a2a_task(task_id)
         if task is None:
             return None
-        if task.state in {"submitted", "working"}:
-            task.state = "canceled"
-            task.updated_at = time.time()
-            self.store.save_a2a_task(task)
+        if task.state in {"completed", "failed", "canceled"}:
+            raise ValueError(f"Cannot cancel A2A task in terminal state {task.state!r}.")
+        task.state = "canceled"
+        task.updated_at = time.time()
+        self.store.save_a2a_task(task)
         return task
 
 
@@ -124,7 +132,7 @@ def build_default_a2a_service(
     card = AgentCard(
         name="aegis-specialist",
         description="A2A specialist agent for evidence synthesis, code audits, and checks.",
-        version="0.2.0",
+        version="0.3.0",
         url=base_url,
         skills=[
             AgentSkill(
@@ -156,28 +164,30 @@ def build_default_a2a_service(
 
 
 class A2AClient:
-    """Async HTTP client talking to any A2A-compatible endpoint (or ASGITransport)."""
+    """Async HTTP client talking to any A2A-compatible endpoint with escaped task paths."""
 
     def __init__(
         self,
         base_url: str,
         *,
         api_key: str | None = None,
+        timeout_seconds: float = 10.0,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
+        self.timeout_seconds = timeout_seconds
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient()
+        self._client = client or httpx.AsyncClient(timeout=timeout_seconds)
 
     def _headers(self) -> dict[str, str]:
-        if not self.api_key:
-            return {}
-        return {"Authorization": f"Bearer {self.api_key}"}
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
     async def get_card(self) -> AgentCard:
         resp = await self._client.get(
-            f"{self.base_url}/.well-known/agent.json", headers=self._headers()
+            f"{self.base_url}/.well-known/agent.json",
+            headers=self._headers(),
+            timeout=self.timeout_seconds,
         )
         resp.raise_for_status()
         return AgentCard.model_validate(resp.json())
@@ -187,20 +197,27 @@ class A2AClient:
             f"{self.base_url}/a2a/tasks",
             json=request.model_dump(exclude_none=True),
             headers=self._headers(),
+            timeout=self.timeout_seconds,
         )
         resp.raise_for_status()
         return A2ATask.model_validate(resp.json())
 
     async def get_task(self, task_id: str) -> A2ATask:
+        safe_id = urllib.parse.quote(task_id, safe="")
         resp = await self._client.get(
-            f"{self.base_url}/a2a/tasks/{task_id}", headers=self._headers()
+            f"{self.base_url}/a2a/tasks/{safe_id}",
+            headers=self._headers(),
+            timeout=self.timeout_seconds,
         )
         resp.raise_for_status()
         return A2ATask.model_validate(resp.json())
 
     async def cancel_task(self, task_id: str) -> A2ATask:
+        safe_id = urllib.parse.quote(task_id, safe="")
         resp = await self._client.post(
-            f"{self.base_url}/a2a/tasks/{task_id}/cancel", headers=self._headers()
+            f"{self.base_url}/a2a/tasks/{safe_id}/cancel",
+            headers=self._headers(),
+            timeout=self.timeout_seconds,
         )
         resp.raise_for_status()
         return A2ATask.model_validate(resp.json())
@@ -211,20 +228,41 @@ class A2AClient:
 
 
 class LocalA2ADelegate:
-    """In-process AgentDelegate wrapper around A2AService."""
+    """Thread-offloaded in-process AgentDelegate wrapper around A2AService."""
 
     def __init__(self, service: A2AService) -> None:
         self.service = service
 
     async def submit_task(self, request: A2ATaskRequest) -> A2ATask:
-        return self.service.submit_task(request)
+        return await asyncio.to_thread(self.service.submit_task, request)
 
 
 class RemoteA2ADelegate:
-    """HTTP AgentDelegate forwarding tasks to a remote A2A agent via A2AClient."""
+    """HTTP AgentDelegate polling submitted/working remote tasks until completion or deadline."""
 
-    def __init__(self, client: A2AClient) -> None:
+    def __init__(
+        self,
+        client: A2AClient,
+        *,
+        poll_interval_s: float = 0.05,
+        deadline_seconds: float = 10.0,
+    ) -> None:
         self.client = client
+        self.poll_interval_s = poll_interval_s
+        self.deadline_seconds = deadline_seconds
 
     async def submit_task(self, request: A2ATaskRequest) -> A2ATask:
-        return await self.client.submit_task(request)
+        task = await self.client.submit_task(request)
+        deadline = time.monotonic() + self.deadline_seconds
+        while task.state in {"submitted", "working"}:
+            if time.monotonic() >= deadline:
+                try:
+                    await self.client.cancel_task(task.task_id)
+                except Exception:
+                    pass
+                raise TimeoutError(
+                    f"Remote A2A task {task.task_id!r} exceeded {self.deadline_seconds}s deadline."
+                )
+            await asyncio.sleep(self.poll_interval_s)
+            task = await self.client.get_task(task.task_id)
+        return task

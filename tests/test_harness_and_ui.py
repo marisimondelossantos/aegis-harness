@@ -33,20 +33,31 @@ async def test_harness_api_hitl_approve_deny_replay_and_ui() -> None:
         assert r1_done["status"] == "DONE"
         assert "ctx-sandbox-policy" in r1_done["citations"]
 
-        # Replay from step 1 MUST pause in HITL_WAIT again (never auto-approve!).
+        # Fork replay from step 1 MUST pause in HITL_WAIT again (never auto-approve!).
         child = (
             await client.post(
                 f"/api/runs/{r1['run_id']}/replay",
-                json={"from_step": 1},
+                json={"from_step": 1, "mode": "fork"},
             )
         ).json()
         assert child["parent_run_id"] == r1["run_id"]
         assert child["status"] == "HITL_WAIT"
 
+        # Recorded playback produces DONE with zero re-execution cost.
+        rec = (
+            await client.post(
+                f"/api/runs/{r1['run_id']}/replay",
+                json={"from_step": 0, "mode": "recorded"},
+            )
+        ).json()
+        assert rec["parent_run_id"] == r1["run_id"]
+        assert rec["spent_usd"] == 0.0
+        assert rec["status"] == "DONE"
+
         # Out-of-bounds from_step returns HTTP 400.
         bad_replay = await client.post(
             f"/api/runs/{r1['run_id']}/replay",
-            json={"from_step": 99},
+            json={"from_step": 99, "mode": "fork"},
         )
         assert bad_replay.status_code == 400
 

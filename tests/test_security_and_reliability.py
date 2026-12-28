@@ -119,6 +119,7 @@ async def test_api_auth_payload_limit_and_non_loopback_guard(
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://aegis.local") as client:
         assert (await client.get("/health")).status_code == 200
+        assert (await client.get("/health")).json() == {"status": "ok"}
         assert (await client.get("/api/runs")).status_code == 401
         assert (
             await client.get("/api/runs", headers={"Authorization": "Bearer wrong"})
@@ -139,7 +140,13 @@ async def test_api_auth_payload_limit_and_non_loopback_guard(
         )
         assert too_big.status_code == 413
 
+        # Unauth oversized body MUST return 401 BEFORE reading/returning 413.
+        unauth_big = await client.post("/api/runs", json={"prompt": "A" * 500})
+        assert unauth_big.status_code == 401
+
     monkeypatch.delenv("AEGIS_API_KEY", raising=False)
+    assert main(["ui", "--host", "0.0.0.0"]) == 2
+    monkeypatch.setenv("AEGIS_API_KEY", "   ")
     assert main(["ui", "--host", "0.0.0.0"]) == 2
 
 

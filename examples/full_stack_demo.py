@@ -1,4 +1,4 @@
-"""Live 4-repo integration demo: contextkit (MCP) + infergate (HTTP) + aegis + traceval."""
+"""Live 4-repo plumbing integration: contextkit (MCP) + infergate (HTTP) + aegis + traceval."""
 
 from __future__ import annotations
 
@@ -54,7 +54,6 @@ class _PlannerUpstream:
                 "[ctx-rrf.md]."
             ),
             "citations": ["ctx-rrf.md"],
-            "estimated_cost_usd": 0.0002,
         }
         return ChatCompletionResponse(
             model=target.model,
@@ -72,40 +71,26 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-class _HybridFullStackPlanner:
-    """Step 0 invokes contextkit MCP via stdio; Step 1 delegates A2A; Step 2 calls infergate."""
+class _FullStackPlanner:
+    """Step 0 invokes registered contextkit MCP tool; Step 1 A2A; Step 2 infergate."""
 
-    def __init__(self, *, ctx_db: Path, bridge: MCPBridge, infergate_url: str) -> None:
-        self.ctx_db = ctx_db
-        self.bridge = bridge
-        self.infergate_url = infergate_url
+    def __init__(self, *, infergate_url: str) -> None:
         self._remote = OpenAICompatPlanner(base_url=infergate_url, model="auto")
-        self.mcp_assembled_tokens = 0
 
     async def next_action(self, run: AgentRun) -> PlannedAction:
         if run.current_step == 0:
-            raw = await self.bridge.call_stdio_tool(
-                sys.executable,
-                [
-                    "-m",
-                    "contextkit.cli",
-                    "--db",
-                    str(self.ctx_db),
-                    "--embedder",
-                    "hash",
-                    "serve-mcp",
-                ],
-                "assemble_context",
-                {"query": run.prompt, "max_tokens": 220, "mode": "hybrid"},
+            return PlannedAction(
+                action_type="mcp",
+                target="contextkit_assemble",
+                arguments={"query": run.prompt, "max_tokens": 220},
+                thought="Retrieve grounded context through AgentHarness + MCPBridge.",
             )
-            payload = json.loads(raw)
-            self.mcp_assembled_tokens = int(payload["used_tokens"])
+        if run.current_step == 1:
             return PlannedAction(
                 action_type="a2a",
                 target="summarize_evidence",
-                arguments={"prompt": str(payload["rendered"])},
-                thought="Pass live contextkit MCP output to A2A specialist.",
-                estimated_cost_usd=0.0003,
+                arguments={"prompt": f"Summarize context for: {run.prompt}"},
+                thought="Delegate evidence summary to A2A specialist.",
             )
         return await self._remote.next_action(run)
 
@@ -146,15 +131,37 @@ async def run_full_stack() -> dict[str, Any]:
             if server.started:
                 break
             time.sleep(0.05)
+        assert server.started, "infergate server failed to start"
 
         try:
-            # 3. Run aegis-harness wired to live contextkit MCP + live infergate HTTP + A2A.
-            bridge = MCPBridge(allowlist={"assemble_context"})
-            planner = _HybridFullStackPlanner(
-                ctx_db=ctx_db,
-                bridge=bridge,
-                infergate_url=f"http://127.0.0.1:{port}/v1",
-            )
+            # 3. Call live contextkit MCP stdio inside AgentHarness via allowlisted MCPBridge.
+            bridge = MCPBridge(allowlist={"contextkit_assemble"})
+            assembled_tokens = 0
+
+            def _mcp_wrapper(args: dict[str, Any]) -> str:
+                nonlocal assembled_tokens
+                raw = asyncio.run(
+                    MCPBridge(allowlist={"assemble_context"}).call_stdio_tool(
+                        sys.executable,
+                        [
+                            "-m",
+                            "contextkit.cli",
+                            "--db",
+                            str(ctx_db),
+                            "--embedder",
+                            "hash",
+                            "serve-mcp",
+                        ],
+                        "assemble_context",
+                        {"query": str(args["query"]), "max_tokens": int(args["max_tokens"])},
+                    )
+                )
+                assembled_tokens = int(json.loads(raw)["used_tokens"])
+                return raw
+
+            bridge.register_tool("contextkit_assemble", _mcp_wrapper)
+            planner = _FullStackPlanner(infergate_url=f"http://127.0.0.1:{port}/v1")
+
             with CheckpointStore(":memory:") as store:
                 a2a = build_default_a2a_service(store)
                 harness = AgentHarness(store, planner=planner, mcp_bridge=bridge, a2a_service=a2a)
@@ -177,7 +184,7 @@ async def run_full_stack() -> dict[str, Any]:
             EvalCase(
                 task_id="fullstack-01",
                 prompt="How does RRF fuse BM25 and vector ranks?",
-                expected_tools=["a2a:summarize_evidence"],
+                expected_tools=["mcp:contextkit_assemble", "a2a:summarize_evidence"],
                 required_citations=["ctx-rrf.md"],
                 expected_substrings=["k=60"],
             )
@@ -188,12 +195,11 @@ async def run_full_stack() -> dict[str, Any]:
         assert report.pass_rate == 1.0, f"traceval failed: {report.model_dump()}"
         assert sft_stats["exported"] == 1
         assert gate_metrics["completed_requests"] >= 1
-        assert planner.mcp_assembled_tokens > 0
+        assert assembled_tokens > 0
 
         return {
-            "contextkit_mcp_tokens": planner.mcp_assembled_tokens,
+            "contextkit_mcp_tokens": assembled_tokens,
             "infergate_completed_requests": gate_metrics["completed_requests"],
-            "infergate_cost_saved_pct": gate_metrics["cost_saved_pct"],
             "aegis_status": run.status,
             "aegis_a2a_tasks": a2a_count,
             "traceval_pass_rate": report.pass_rate,

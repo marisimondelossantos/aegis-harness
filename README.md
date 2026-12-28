@@ -4,28 +4,33 @@
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-Durable, policy-gated agent runtime uniting **atomic SQLite checkpoint/replay**, **fail-closed hardened Docker sandboxing**, **real deterministic `VERIFY` checks**, **allowlisted MCP + local/remote A2A delegation**, and an **offline Trace & Replay Observatory UI**.
+Durable, policy-gated agent runtime uniting **action-intent crash recovery**, **thread-safe atomic SQLite checkpoints**, **fail-closed hardened Docker sandboxing**, **server-controlled `CostPolicy` budgets**, **strict `VERIFY` grounding**, **fail-closed MCP + async-polling A2A**, and an **offline Trace & Replay Observatory UI**.
 
-![Aegis Trace & Replay Observatory v0.2.0](docs/observatory.png)
+![Aegis Trace & Replay Observatory v0.3.0](docs/observatory.png)
 
-## What Changed in `v0.2.0` (Security & Correctness Hardening)
+## What Changed in `v0.3.0` (Execution Integrity & Swarm Hard-Test Fixes)
 
-Following a strict technical review of `v0.1.0`, every P0 and P1 security/reliability issue was fixed with regression tests:
+After an independent swarm hard-test pass reproduced 23 bugs in `v0.2.0`, **`v0.3.0`** fixes every P0 and verified P1 issue with regression tests:
 
-- **Fail-closed hardened sandbox (`sandbox.py`):** Refuses unsafe subprocess fallback by default (`SandboxUnavailableError`) unless `allow_unsafe_subprocess=True` is passed explicitly for dev/tests. Docker runs with `--user 65534:65534 --cap-drop=ALL --security-opt=no-new-privileges:true --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m`. Output is capped at 16 KB **while streaming** (kills process tree immediately on overflow or timeout).
-- **Control API auth & limits (`ui.py`, `cli.py`):** Optional constant-time Bearer token auth (`AEGIS_API_KEY`) on `/api/*` and `/a2a/*`, request body limit (`413`), and CLI refusal to bind non-loopback hosts without `AEGIS_API_KEY`.
-- **No silent HITL bypass (`runner.py`, `static/index.html`):** Removed `Auto-approve` from the UI and API; replay **always** honors `HITLPolicy`. Replaced all inline `onclick` handlers with DOM `addEventListener` + `textContent`.
-- **Approved-action failure bug fixed (`runner.py`):** `resume_run()` now stops immediately if an approved action ends `FAILED` instead of overwriting status back to `PLAN`. Failed actions no longer increment `current_step`.
-- **Atomic checkpoints + accurate `traceval` export (`state.py`):** Enabled `PRAGMA foreign_keys = ON`, switched upserts to `ON CONFLICT(run_id) DO UPDATE` (preventing `ON DELETE CASCADE` event loss), wrapped run+event writes in one transaction (`commit_step`), bounded `fork_run(from_step)`, and added explicit `event_kind` so `traceval` exports **only** `tool_exec` events (never `HITL_WAIT` or `verification`).
-- **Pre-execution budgets & real `VERIFY` stage (`runner.py`):** Rejects actions **before** execution if `spent + estimated > budget`, records real provider `usage` tokens from `OpenAICompatPlanner`, and runs deterministic output + grounded-citation checks in `VERIFY`.
-- **First-class remote A2A delegation (`a2a.py`):** Added `AgentDelegate` protocol with `LocalA2ADelegate` and `RemoteA2ADelegate` wired directly into `AgentHarness`.
+- **Concurrent approval safety (`runner.py`, `state.py`, `ui.py`):** Added per-`run_id` `asyncio.Lock` + atomic DB CAS (`claim_hitl_approval`), returning HTTP `409` on duplicate/racing `/approve` calls (guaranteed single execution).
+- **Durable `ActionIntent` crash recovery (`models.py`, `state.py`, `runner.py`):** Persists `PREPARED → APPROVED → EXECUTING → EXECUTED → VERIFIED/FAILED/UNKNOWN` intents atomically:
+  - Crash after `APPROVED` → `resume_run()` executes the approved intent (no orphan `HITL_WAIT`).
+  - Crash during `EXECUTING` → marks `UNKNOWN` and pauses in `HITL_WAIT` for human reconciliation (never blindly repeats side effects).
+  - Crash after `EXECUTED` → completes `VERIFY` without re-running the tool.
+- **Authoritative `CostPolicy` & finite-number checks (`models.py`, `hitl.py`):** Server-side token/action pricing blocks LLM `estimated_cost_usd=0.0` spoofing; `ConfigDict(allow_inf_nan=False)` rejects `+Infinity`/`NaN` across all models; `HITLPolicy` normalizes targets (catches `WRITE_FILE`, `'write_file '`, `'./write_file'`, `'mcp:write_file'`).
+- **Pure-ASGI security middleware (`ui.py`, `cli.py`):** Checks Bearer auth (`bytes` `hmac.compare_digest`, fixing non-ASCII HTTP `500` → `401`) **before** reading body bytes, enforces streaming 64 KB cap on chunked bodies (`413`), sets security headers (`CSP`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, `no-store`), minimizes `/health`, and rejects whitespace-only `AEGIS_API_KEY` on non-loopback binds.
+- **Secret redaction & thread-safe SQLite (`redaction.py`, `state.py`):** Scrubs `sk-`, `Bearer`, `ghp_`, `AKIA`, `AIza` before SQLite persistence and `traceval` export; wraps all DB access in `threading.RLock` + `busy_timeout=5000`; adds `schema_meta` version tracking (`v3`), split `prompt_tokens`/`completion_tokens`, strict `fork_run` bounds (`0..current_step`), and explicit **`recorded`** vs **`fork`** replay modes.
+- **Hardened sandbox (`sandbox.py`):** Async stdin writer (fixes >pipe-buffer deadlock), **one shared 16 KB output cap** across `stdout + stderr`, explicit `--name` + `docker rm -f` cleanup in `finally:`, `--memory-swap`, `--ipc=none`, `--ulimit nofile=64:64`, finite timeout validation, and 30s TTL Docker availability cache.
+- **Fail-closed MCP & async A2A (`mcp_bridge.py`, `a2a.py`):** `MCPBridge()` defaults to empty allowlist, checks MCP v2 `is_error` / v1 `isError` cleanly outside `anyio` task group, enforces 15s timeout & 16 KB cap. A2A rejects duplicate `task_id` / terminal cancel (`409`), URL-escapes `task_id`, polls `submitted`/`working` remote tasks with deadline cancellation, and offloads sync local calls via `asyncio.to_thread`.
+- **Stricter `VERIFY` (`runner.py`):** Checks raw outputs (empty sandbox/A2A fails), extracts inline `[cite-id]` markers, rejects citations with zero retrieved sources, rejects missing citations when MCP sources exist, and extracts trusted citations only from `mcp` outputs.
+- **Cross-platform CI (`.github/workflows/ci.yml`):** `verify` matrix runs on both **`ubuntu-latest`** (with live hardened Docker test) and **`windows-latest`**, plus **`integration`** (4-repo plumbing test).
 
 ## How the 4-Repo Stack Composes
 
 ```text
                ┌──────────────────────────────────────────────────┐
-               │  aegis-harness v0.2.0 (Flagship Runtime)         │
-               │  PLAN -> POLICY/HITL -> ACT -> VERIFY -> DONE    │
+               │  aegis-harness v0.3.0 (Flagship Runtime)         │
+               │  INTENT -> HITL -> EXEC -> VERIFY -> DONE/FAIL   │
                │  Atomic SQLite · Hardened Sandbox · UI (:8787)   │
                └───┬────────────────────┬─────────────────────┬───┘
      MCP (stdio)   │                    │ OpenAI-Compat HTTP  │ tool_exec JSONL
@@ -49,20 +54,18 @@ uv run pytest -v
 uv run aegis demo
 ```
 
-### Launch the Observatory UI
-
 ```bash
-# Local loopback (recommended with Docker running)
+# Local loopback UI
 uv run aegis ui --host 127.0.0.1 --port 8787
 
-# Non-loopback binding requires AEGIS_API_KEY
+# Non-loopback binding requires non-empty AEGIS_API_KEY
 export AEGIS_API_KEY="replace-with-strong-secret"
 uv run aegis ui --host 0.0.0.0 --port 8787
 ```
 
 ## Verified Plumbing Integration (`examples/full_stack_demo.py`)
 
-*Note: This test uses deterministic local mock planner responses through `infergate` to verify live wire-level integration across all four real packages — it is a plumbing integration test, not a benchmark of autonomous LLM reasoning.*
+*Note: Uses deterministic local mock LLM responses through `infergate` to verify live wire-level integration across all four real packages (now routing `contextkit` MCP through `AgentHarness` + `MCPBridge`) — a plumbing test, not a live LLM benchmark.*
 
 ```bash
 uv run \
@@ -78,7 +81,6 @@ Verified output (Windows / Python `3.12.16`):
 {
   "contextkit_mcp_tokens": 44,
   "infergate_completed_requests": 1,
-  "infergate_cost_saved_pct": 0.0,
   "aegis_status": "DONE",
   "aegis_a2a_tasks": 1,
   "traceval_pass_rate": 1.0,
@@ -87,21 +89,20 @@ Verified output (Windows / Python `3.12.16`):
 }
 ```
 
-## Verified `aegis demo` Output (`v0.2.0`)
+## Verified `aegis demo` Output (`v0.3.0`)
 
-Measured locally on Windows / Python `3.12.16` (Docker daemon stopped, so demo explicitly opted into dev-only subprocess mode):
+Measured locally on Windows / Python `3.12.16` (Docker daemon stopped, dev-only subprocess opt-in):
 
-- `primary_run_id`: `run-ec28293c53` → `HITL_WAIT` → approved → `DONE` (`10` events recorded, **`3` `tool_exec` steps** exported to `traceval`, `$0.0018`, citations `['ctx-rrf-fusion', 'ctx-sandbox-policy']`)
-- `replay_run_id`: `run-eb1b00e22c` (forked from step `1` → **`HITL_WAIT`** again → approved → `DONE`)
-- `a2a_tasks_recorded`: `2` · `traceval_exported`: `2` · `sandbox_backend`: `subprocess exit=0`
+- `primary_run_id`: `run-94a16d6ff6` → `HITL_WAIT` → approved → `DONE` (`10` events, `3` `tool_exec` steps, server-priced `$0.0027`, citations `['ctx-rrf-fusion', 'ctx-sandbox-policy']`)
+- `recorded_replay_id`: `run-54bb96d08a` (`spent_usd=0.0`, zero side effects)
+- `fork_replay_id`: `run-dd928fe729` (forked from step `1` → `HITL_WAIT` → approved → `DONE`)
 - `sandbox_warning`: `Docker unavailable; demo ran with allow_unsafe_subprocess=True (dev-only).`
 
-## Honest Scope & Remaining Limitations (Prototype -> Production)
+## Remaining Non-Goals / Limitations
 
-This repository is a hardened single-node prototype — not yet a multi-tenant production platform:
-
-- **Not yet implemented:** Multi-user RBAC / per-run ownership, API rate limiting, background async A2A worker queues with mid-flight cancellation, idempotency reconciliation for unknown external API outcomes, pinned container image digests / gVisor / Firecracker, and LLM-powered specialist skills (built-in A2A skills remain deterministic demo placeholders).
-- **Subprocess opt-in caveat:** `allow_unsafe_subprocess=True` isolates cwd, env vars, timeout, and streamed output size — it does **not** provide OS, filesystem, or network isolation. Keep it `False` for any untrusted code.
+This is a hardened single-node prototype, not a multi-tenant cloud platform:
+- Multi-user RBAC / per-run ownership, API rate limiting, TLS termination (use a reverse proxy), background async A2A worker queues, pinned container image digests / gVisor / Firecracker, and LLM-backed specialist skills (built-in A2A skills remain deterministic demo placeholders).
+- `allow_unsafe_subprocess=True` isolates env/cwd/timeout/output only — never enable it for untrusted code.
 
 ## License
 

@@ -36,8 +36,8 @@ async def test_crash_resume_replay_and_traceval_export(tmp_path: Path) -> None:
         tool_steps = [e.step_index for e in resumed.events if e.event_kind == "tool_exec"]
         assert tool_steps == [0, 1, 2]
 
-        # Time-travel replay fork from step 1 into a brand-new run_id.
-        forked = await harness.replay_from_step(resumed.run_id, from_step=1)
+        # Time-travel fork replay from step 1 into a brand-new run_id.
+        forked = await harness.replay_from_step(resumed.run_id, from_step=1, mode="fork")
         assert forked.run_id != resumed.run_id
         assert forked.parent_run_id == resumed.run_id
         assert forked.forked_from_step == 1

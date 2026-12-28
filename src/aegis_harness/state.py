@@ -1,94 +1,139 @@
-"""Atomic SQLite checkpoint store with foreign keys, replay bounds, and accurate traceval."""
+"""Thread-safe atomic SQLite store with action intents, secret redaction, and replay modes."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+import time
 import uuid
 from pathlib import Path
 from types import TracebackType
 from typing import Any
 
-from aegis_harness.models import A2ATask, AgentRun, PendingApproval, StepEvent
+from aegis_harness.models import (
+    A2ATask,
+    ActionIntent,
+    AgentRun,
+    PendingApproval,
+    PlannedAction,
+    StepEvent,
+)
+from aegis_harness.redaction import redact_obj, redact_secrets
+
+_SCHEMA_VERSION = 3
 
 
 class CheckpointStore:
-    """Persistent WAL-mode SQLite store with atomic state+event transactions."""
+    """Thread-safe WAL-mode SQLite store with atomic step+intent transactions."""
 
     def __init__(self, db_path: Path | str = ":memory:") -> None:
         self.db_path = Path(db_path)
         if str(db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON;")
-        self._conn.executescript(
-            """
-            PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS runs (
-                run_id TEXT PRIMARY KEY,
-                task_id TEXT NOT NULL,
-                prompt TEXT NOT NULL,
-                status TEXT NOT NULL,
-                current_step INTEGER NOT NULL,
-                max_steps INTEGER NOT NULL,
-                budget_usd REAL NOT NULL,
-                spent_usd REAL NOT NULL,
-                total_tokens INTEGER NOT NULL,
-                final_answer TEXT NOT NULL,
-                citations_json TEXT NOT NULL,
-                error TEXT,
-                parent_run_id TEXT,
-                forked_from_step INTEGER,
-                pending_approval_json TEXT,
-                updated_at REAL NOT NULL DEFAULT (unixepoch('now'))
-            );
-            CREATE TABLE IF NOT EXISTS events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id TEXT NOT NULL,
-                step_index INTEGER NOT NULL,
-                state TEXT NOT NULL,
-                event_kind TEXT NOT NULL DEFAULT 'tool_exec',
-                action_type TEXT NOT NULL,
-                target TEXT NOT NULL,
-                arguments_json TEXT NOT NULL,
-                output TEXT NOT NULL,
-                error TEXT,
-                idempotency_key TEXT NOT NULL DEFAULT '',
-                tokens INTEGER NOT NULL,
-                cost_usd REAL NOT NULL,
-                latency_ms REAL NOT NULL,
-                timestamp REAL NOT NULL,
-                FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, step_index);
-            CREATE TABLE IF NOT EXISTS a2a_tasks (
-                task_id TEXT PRIMARY KEY,
-                skill TEXT NOT NULL,
-                prompt TEXT NOT NULL,
-                state TEXT NOT NULL,
-                artifact TEXT NOT NULL,
-                error TEXT,
-                created_at REAL NOT NULL,
-                updated_at REAL NOT NULL
-            );
-            """
-        )
-        # Ensure older v0.1.0 DB files get the new columns cleanly if reopened.
-        # shortcut: minimal column check; add Alembic/migration versioning for multi-node schema.
-        cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(events)").fetchall()}
-        if "event_kind" not in cols:
-            self._conn.execute(
-                "ALTER TABLE events ADD COLUMN event_kind TEXT NOT NULL DEFAULT 'tool_exec'"
+        with self._lock:
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            self._conn.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS schema_meta (
+                    version INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    current_step INTEGER NOT NULL,
+                    max_steps INTEGER NOT NULL,
+                    budget_usd REAL NOT NULL,
+                    spent_usd REAL NOT NULL,
+                    total_tokens INTEGER NOT NULL,
+                    final_answer TEXT NOT NULL,
+                    citations_json TEXT NOT NULL,
+                    error TEXT,
+                    parent_run_id TEXT,
+                    forked_from_step INTEGER,
+                    pending_approval_json TEXT,
+                    updated_at REAL NOT NULL DEFAULT (unixepoch('now'))
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    step_index INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    event_kind TEXT NOT NULL DEFAULT 'tool_exec',
+                    action_type TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    arguments_json TEXT NOT NULL,
+                    output TEXT NOT NULL,
+                    error TEXT,
+                    idempotency_key TEXT NOT NULL DEFAULT '',
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    tokens INTEGER NOT NULL,
+                    cost_usd REAL NOT NULL,
+                    latency_ms REAL NOT NULL,
+                    timestamp REAL NOT NULL,
+                    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, step_index);
+                CREATE TABLE IF NOT EXISTS action_intents (
+                    intent_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    step_index INTEGER NOT NULL,
+                    action_json TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    lifecycle TEXT NOT NULL,
+                    reserved_cost_usd REAL NOT NULL,
+                    output TEXT NOT NULL,
+                    error TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_intents_run ON action_intents(run_id, step_index);
+                CREATE TABLE IF NOT EXISTS a2a_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    skill TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    artifact TEXT NOT NULL,
+                    error TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                """
             )
-        if "idempotency_key" not in cols:
-            self._conn.execute(
-                "ALTER TABLE events ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''"
-            )
-        self._conn.commit()
+            # Safe additive column upgrades for older v0.1.0/v0.2.0 DB files.
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(events)").fetchall()
+            }
+            for col_name, col_def in (
+                ("event_kind", "TEXT NOT NULL DEFAULT 'tool_exec'"),
+                ("idempotency_key", "TEXT NOT NULL DEFAULT ''"),
+                ("prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in cols:
+                    self._conn.execute(f"ALTER TABLE events ADD COLUMN {col_name} {col_def}")
+            meta = self._conn.execute("SELECT version FROM schema_meta LIMIT 1").fetchone()
+            if meta is None:
+                self._conn.execute(
+                    "INSERT INTO schema_meta (version) VALUES (?)", (_SCHEMA_VERSION,)
+                )
+            elif int(meta["version"]) < _SCHEMA_VERSION:
+                self._conn.execute("UPDATE schema_meta SET version = ?", (_SCHEMA_VERSION,))
+            self._conn.commit()
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def __enter__(self) -> CheckpointStore:
         return self
@@ -102,13 +147,11 @@ class CheckpointStore:
         self.close()
 
     def _upsert_run_sql(self, run: AgentRun) -> None:
-        approval_json = (
-            json.dumps(run.pending_approval.model_dump(), ensure_ascii=False)
-            if run.pending_approval is not None
-            else None
-        )
-        # Use ON CONFLICT DO UPDATE (never INSERT OR REPLACE) so FK ON DELETE CASCADE
-        # never wipes historical events for this run_id.
+        approval_json: str | None = None
+        if run.pending_approval is not None:
+            safe_apr = redact_obj(run.pending_approval.model_dump())
+            approval_json = json.dumps(safe_apr, ensure_ascii=False)
+        # ON CONFLICT DO UPDATE (never INSERT OR REPLACE) avoids ON DELETE CASCADE wiping events.
         self._conn.execute(
             """
             INSERT INTO runs (
@@ -136,16 +179,16 @@ class CheckpointStore:
             (
                 run.run_id,
                 run.task_id,
-                run.prompt,
+                redact_secrets(run.prompt),
                 run.status,
                 run.current_step,
                 run.max_steps,
                 run.budget_usd,
                 run.spent_usd,
                 run.total_tokens,
-                run.final_answer,
+                redact_secrets(run.final_answer),
                 json.dumps(run.citations, ensure_ascii=False),
-                run.error,
+                None if run.error is None else redact_secrets(run.error),
                 run.parent_run_id,
                 run.forked_from_step,
                 approval_json,
@@ -153,13 +196,16 @@ class CheckpointStore:
         )
 
     def _insert_event_sql(self, run_id: str, event: StepEvent) -> None:
+        safe_args = redact_obj(event.arguments)
+        safe_out = redact_secrets(event.output)
+        safe_err = None if event.error is None else redact_secrets(event.error)
         self._conn.execute(
             """
             INSERT INTO events (
                 run_id, step_index, state, event_kind, action_type, target,
-                arguments_json, output, error, idempotency_key, tokens,
-                cost_usd, latency_ms, timestamp
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                arguments_json, output, error, idempotency_key, prompt_tokens,
+                completion_tokens, tokens, cost_usd, latency_ms, timestamp
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
@@ -168,10 +214,12 @@ class CheckpointStore:
                 event.event_kind,
                 event.action_type,
                 event.target,
-                json.dumps(event.arguments, ensure_ascii=False),
-                event.output,
-                event.error,
+                json.dumps(safe_args, ensure_ascii=False),
+                safe_out,
+                safe_err,
                 event.idempotency_key,
+                event.prompt_tokens,
+                event.completion_tokens,
                 event.tokens,
                 event.cost_usd,
                 event.latency_ms,
@@ -179,24 +227,118 @@ class CheckpointStore:
             ),
         )
 
-    def commit_step(self, run: AgentRun, event: StepEvent | None = None) -> None:
-        """Atomically persist run snapshot and optional event inside one SQLite transaction."""
-        with self._conn:
+    def _upsert_intent_sql(self, intent: ActionIntent) -> None:
+        safe_action = redact_obj(intent.action.model_dump())
+        self._conn.execute(
+            """
+            INSERT INTO action_intents (
+                intent_id, run_id, step_index, action_json, idempotency_key,
+                lifecycle, reserved_cost_usd, output, error, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(intent_id) DO UPDATE SET
+                lifecycle=excluded.lifecycle,
+                output=excluded.output,
+                error=excluded.error,
+                updated_at=excluded.updated_at
+            """,
+            (
+                intent.intent_id,
+                intent.run_id,
+                intent.step_index,
+                json.dumps(safe_action, ensure_ascii=False),
+                intent.idempotency_key,
+                intent.lifecycle,
+                intent.reserved_cost_usd,
+                redact_secrets(intent.output),
+                None if intent.error is None else redact_secrets(intent.error),
+                intent.created_at,
+                time.time(),
+            ),
+        )
+
+    def commit_step(
+        self,
+        run: AgentRun,
+        event: StepEvent | None = None,
+        intent: ActionIntent | None = None,
+    ) -> None:
+        """Atomically persist run snapshot, optional event, and optional action intent."""
+        with self._lock, self._conn:
             self._upsert_run_sql(run)
             if event is not None:
                 self._insert_event_sql(run.run_id, event)
+            if intent is not None:
+                self._upsert_intent_sql(intent)
         if event is not None:
-            run.events.append(event)
+            safe_ev = event.model_copy(
+                update={
+                    "arguments": redact_obj(event.arguments),
+                    "output": redact_secrets(event.output),
+                    "error": None if event.error is None else redact_secrets(event.error),
+                }
+            )
+            run.events.append(safe_ev)
 
     def save_run(self, run: AgentRun) -> None:
-        """Persist run state snapshot atomically."""
-        with self._conn:
+        with self._lock, self._conn:
             self._upsert_run_sql(run)
 
     def append_event(self, run_id: str, event: StepEvent) -> None:
-        """Append one immutable step transition event."""
-        with self._conn:
+        with self._lock, self._conn:
             self._insert_event_sql(run_id, event)
+
+    def save_intent(self, intent: ActionIntent) -> None:
+        with self._lock, self._conn:
+            self._upsert_intent_sql(intent)
+
+    def _row_to_intent(self, row: sqlite3.Row) -> ActionIntent:
+        return ActionIntent(
+            intent_id=str(row["intent_id"]),
+            run_id=str(row["run_id"]),
+            step_index=int(row["step_index"]),
+            action=PlannedAction.model_validate_json(str(row["action_json"])),
+            idempotency_key=str(row["idempotency_key"]),
+            lifecycle=row["lifecycle"],
+            reserved_cost_usd=float(row["reserved_cost_usd"]),
+            output=str(row["output"]),
+            error=None if row["error"] is None else str(row["error"]),
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    def get_active_intent(self, run_id: str) -> ActionIntent | None:
+        """Return latest non-terminal intent (PREPARED/APPROVED/EXECUTING/EXECUTED/UNKNOWN)."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM action_intents
+                WHERE run_id = ?
+                  AND lifecycle IN ('PREPARED', 'APPROVED', 'EXECUTING', 'EXECUTED', 'UNKNOWN')
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (run_id,),
+            ).fetchone()
+        return None if row is None else self._row_to_intent(row)
+
+    def claim_hitl_approval(self, run_id: str) -> tuple[AgentRun, PendingApproval] | None:
+        """Atomically claim a pending HITL approval (prevents concurrent double-approve races)."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM runs WHERE run_id = ? AND status = 'HITL_WAIT' "
+                "AND pending_approval_json IS NOT NULL",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            run = self._row_to_run(row, include_events=True)
+            if run.pending_approval is None or run.pending_approval.status != "pending":
+                return None
+            approval = run.pending_approval
+            run.pending_approval = None
+            run.status = "ACT"
+            self._upsert_run_sql(run)
+            return run, approval
 
     def _row_to_event(self, row: sqlite3.Row) -> StepEvent:
         return StepEvent(
@@ -209,6 +351,8 @@ class CheckpointStore:
             output=str(row["output"]),
             error=None if row["error"] is None else str(row["error"]),
             idempotency_key=str(row["idempotency_key"]),
+            prompt_tokens=int(row["prompt_tokens"]),
+            completion_tokens=int(row["completion_tokens"]),
             tokens=int(row["tokens"]),
             cost_usd=float(row["cost_usd"]),
             latency_ms=float(row["latency_ms"]),
@@ -251,76 +395,118 @@ class CheckpointStore:
         )
 
     def get_run(self, run_id: str) -> AgentRun | None:
-        """Load a run snapshot with its full ordered event timeline."""
-        row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-        return None if row is None else self._row_to_run(row, include_events=True)
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            return None if row is None else self._row_to_run(row, include_events=True)
 
     def list_runs(self, *, limit: int = 50) -> list[AgentRun]:
-        """List recent runs ordered newest first."""
-        rows = self._conn.execute(
-            "SELECT * FROM runs ORDER BY rowid DESC LIMIT ?", (limit,)
-        ).fetchall()
-        return [self._row_to_run(r, include_events=True) for r in rows]
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM runs ORDER BY rowid DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [self._row_to_run(r, include_events=True) for r in rows]
 
     def fork_run(self, source_run_id: str, from_step: int) -> AgentRun:
-        """Clone events < from_step atomically into a new run; validates 0 <= from_step <= max."""
-        source = self.get_run(source_run_id)
-        if source is None:
-            raise KeyError(f"Unknown run_id: {source_run_id!r}")
-        max_step = max((e.step_index for e in source.events), default=-1) + 1
-        if from_step < 0 or from_step > max_step:
-            raise ValueError(
-                f"from_step={from_step} out of bounds for run {source_run_id!r} "
-                f"(valid range: 0..{max_step})."
+        """Clone events < from_step; bounds strictly to completed steps (0..current_step)."""
+        with self._lock:
+            source = self.get_run(source_run_id)
+            if source is None:
+                raise KeyError(f"Unknown run_id: {source_run_id!r}")
+            max_step = source.current_step
+            if from_step < 0 or from_step > max_step:
+                raise ValueError(
+                    f"from_step={from_step} out of bounds for run {source_run_id!r} "
+                    f"(valid range: 0..{max_step})."
+                )
+            kept_events = [e for e in source.events if e.step_index < from_step]
+            spent = round(sum(e.cost_usd for e in kept_events), 6)
+            tokens = sum(e.tokens for e in kept_events)
+            forked = AgentRun(
+                run_id=f"run-{uuid.uuid4().hex[:10]}",
+                task_id=source.task_id,
+                prompt=source.prompt,
+                status="PLAN",
+                current_step=from_step,
+                max_steps=source.max_steps,
+                budget_usd=source.budget_usd,
+                spent_usd=spent,
+                total_tokens=tokens,
+                parent_run_id=source.run_id,
+                forked_from_step=from_step,
+                events=kept_events,
             )
+            with self._conn:
+                self._upsert_run_sql(forked)
+                for ev in kept_events:
+                    self._insert_event_sql(forked.run_id, ev)
+            return forked
 
-        kept_events = [e for e in source.events if e.step_index < from_step]
-        spent = round(sum(e.cost_usd for e in kept_events), 6)
-        tokens = sum(e.tokens for e in kept_events)
-        forked = AgentRun(
-            run_id=f"run-{uuid.uuid4().hex[:10]}",
-            task_id=source.task_id,
-            prompt=source.prompt,
-            status="PLAN",
-            current_step=from_step,
-            max_steps=source.max_steps,
-            budget_usd=source.budget_usd,
-            spent_usd=spent,
-            total_tokens=tokens,
-            parent_run_id=source.run_id,
-            forked_from_step=from_step,
-            events=kept_events,
-        )
-        with self._conn:
-            self._upsert_run_sql(forked)
-            for ev in kept_events:
-                self._insert_event_sql(forked.run_id, ev)
-        return forked
+    def create_recorded_replay(self, source_run_id: str, from_step: int) -> AgentRun:
+        """Create a read-only playback run reusing recorded events (zero side effects)."""
+        with self._lock:
+            source = self.get_run(source_run_id)
+            if source is None:
+                raise KeyError(f"Unknown run_id: {source_run_id!r}")
+            if from_step < 0 or from_step > source.current_step:
+                raise ValueError(
+                    f"from_step={from_step} out of bounds (valid: 0..{source.current_step})."
+                )
+            kept = [e for e in source.events if e.step_index >= from_step]
+            playback = AgentRun(
+                run_id=f"run-{uuid.uuid4().hex[:10]}",
+                task_id=source.task_id,
+                prompt=source.prompt,
+                status=source.status if source.status in {"DONE", "FAILED"} else "DONE",
+                current_step=source.current_step,
+                max_steps=source.max_steps,
+                budget_usd=source.budget_usd,
+                spent_usd=0.0,
+                total_tokens=sum(e.tokens for e in kept),
+                final_answer=source.final_answer,
+                citations=list(source.citations),
+                error=source.error,
+                parent_run_id=source.run_id,
+                forked_from_step=from_step,
+                events=kept,
+            )
+            with self._conn:
+                self._upsert_run_sql(playback)
+                for ev in kept:
+                    self._insert_event_sql(playback.run_id, ev)
+            return playback
 
     def save_a2a_task(self, task: A2ATask) -> None:
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
-                INSERT OR REPLACE INTO a2a_tasks
+                INSERT INTO a2a_tasks
                     (task_id, skill, prompt, state, artifact, error, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    skill=excluded.skill,
+                    prompt=excluded.prompt,
+                    state=excluded.state,
+                    artifact=excluded.artifact,
+                    error=excluded.error,
+                    updated_at=excluded.updated_at
                 """,
                 (
                     task.task_id,
                     task.skill,
-                    task.prompt,
+                    redact_secrets(task.prompt),
                     task.state,
-                    task.artifact,
-                    task.error,
+                    redact_secrets(task.artifact),
+                    None if task.error is None else redact_secrets(task.error),
                     task.created_at,
                     task.updated_at,
                 ),
             )
 
     def get_a2a_task(self, task_id: str) -> A2ATask | None:
-        row = self._conn.execute(
-            "SELECT * FROM a2a_tasks WHERE task_id = ?", (task_id,)
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM a2a_tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
         if row is None:
             return None
         return A2ATask(
@@ -335,9 +521,10 @@ class CheckpointStore:
         )
 
     def list_a2a_tasks(self, *, limit: int = 50) -> list[A2ATask]:
-        rows = self._conn.execute(
-            "SELECT * FROM a2a_tasks ORDER BY rowid DESC LIMIT ?", (limit,)
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM a2a_tasks ORDER BY rowid DESC LIMIT ?", (limit,)
+            ).fetchall()
         return [
             A2ATask(
                 task_id=str(r["task_id"]),
@@ -354,13 +541,25 @@ class CheckpointStore:
 
     @staticmethod
     def to_traceval_dict(run: AgentRun) -> dict[str, Any]:
-        """Export only actual tool_exec events into traceval AgentTrajectory format."""
+        """Export real tool executions (including failed calls) with split tokens & redaction."""
         steps: list[dict[str, Any]] = []
         total_latency = 0.0
         for ev in run.events:
             total_latency += ev.latency_ms
-            if ev.event_kind != "tool_exec" or ev.action_type == "finish":
+            is_real_tool = (
+                ev.event_kind == "tool_exec"
+                or (
+                    ev.event_kind == "error"
+                    and bool(ev.idempotency_key)
+                    and ev.action_type != "finish"
+                )
+            )
+            if not is_real_tool or ev.action_type == "finish":
                 continue
+            p_tok = ev.prompt_tokens
+            c_tok = ev.completion_tokens
+            if p_tok == 0 and c_tok == 0 and ev.tokens > 0:
+                p_tok = ev.tokens
             steps.append(
                 {
                     "step_index": ev.step_index,
@@ -370,37 +569,37 @@ class CheckpointStore:
                             "name": (
                                 f"{ev.action_type}:{ev.target}" if ev.target else ev.action_type
                             ),
-                            "arguments": ev.arguments,
-                            "output": ev.output,
-                            "error": ev.error,
+                            "arguments": redact_obj(ev.arguments),
+                            "output": redact_secrets(ev.output),
+                            "error": None if ev.error is None else redact_secrets(ev.error),
                             "latency_ms": ev.latency_ms,
                         }
                     ],
-                    "prompt_tokens": ev.tokens,
-                    "completion_tokens": 0,
+                    "prompt_tokens": p_tok,
+                    "completion_tokens": c_tok,
                     "latency_ms": ev.latency_ms,
                 }
             )
         return {
             "trace_id": run.run_id,
             "task_id": run.task_id,
-            "prompt": run.prompt,
+            "prompt": redact_secrets(run.prompt),
             "steps": steps,
-            "final_answer": run.final_answer,
-            "citations": run.citations,
-            "abstained": run.status == "FAILED",
+            "final_answer": redact_secrets(run.final_answer),
+            "citations": list(run.citations),
+            "abstained": False,
             "total_tokens": run.total_tokens,
             "total_cost_usd": round(run.spent_usd, 6),
             "total_latency_ms": round(total_latency, 2),
             "metadata": {
                 "status": run.status,
+                "error": None if run.error is None else redact_secrets(run.error),
                 "parent_run_id": run.parent_run_id,
                 "forked_from_step": run.forked_from_step,
             },
         }
 
     def export_traceval_jsonl(self, run_ids: list[str], output_path: Path | str) -> int:
-        """Write selected runs as traceval-compatible JSONL."""
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         written = 0

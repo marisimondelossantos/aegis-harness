@@ -1,4 +1,4 @@
-"""aegis-harness: durable sandboxed MCP+A2A agent runtime with HITL gates and trace UI."""
+"""aegis-harness: durable sandboxed MCP+A2A runtime with action intents and replay UI."""
 
 from aegis_harness.a2a import (
     A2AClient,
@@ -10,6 +10,8 @@ from aegis_harness.a2a import (
 )
 from aegis_harness.hitl import HITLPolicy
 from aegis_harness.mcp_bridge import MCPBridge
+from aegis_harness.models import CostPolicy
+from aegis_harness.redaction import redact_obj, redact_secrets
 from aegis_harness.runner import AgentHarness, MockPlanner, OpenAICompatPlanner, Planner
 from aegis_harness.sandbox import SandboxExecutor, SandboxUnavailableError
 from aegis_harness.state import CheckpointStore
@@ -21,6 +23,7 @@ __all__ = [
     "AgentDelegate",
     "AgentHarness",
     "CheckpointStore",
+    "CostPolicy",
     "HITLPolicy",
     "LocalA2ADelegate",
     "MCPBridge",
@@ -32,4 +35,6 @@ __all__ = [
     "SandboxUnavailableError",
     "build_default_a2a_service",
     "create_app",
+    "redact_obj",
+    "redact_secrets",
 ]

@@ -1,4 +1,4 @@
-"""Command-line interface for aegis-harness with non-loopback auth enforcement."""
+"""Command-line interface for aegis-harness with strict non-loopback auth guard."""
 
 from __future__ import annotations
 
@@ -50,8 +50,14 @@ async def _run_demo_async() -> dict[str, Any]:
         completed = await harness.resume_run(
             paused.run_id, approve=True, reviewer_note="approved in demo"
         )
-        # Replay honors HITLPolicy (pauses at sandbox instead of silently auto-approving).
-        replayed_paused = await harness.replay_from_step(completed.run_id, from_step=1)
+        # 1. Recorded playback (zero side effects).
+        recorded = await harness.replay_from_step(
+            completed.run_id, from_step=0, mode="recorded"
+        )
+        # 2. Fork & re-run (honors HITLPolicy and pauses again at sandbox!).
+        replayed_paused = await harness.replay_from_step(
+            completed.run_id, from_step=1, mode="fork"
+        )
         replayed_done = await harness.resume_run(
             replayed_paused.run_id, approve=True, reviewer_note="approved replay"
         )
@@ -72,11 +78,12 @@ async def _run_demo_async() -> dict[str, Any]:
             "traceval_tool_steps": len(first_tv["steps"]),
             "spent_usd": completed.spent_usd,
             "citations": completed.citations,
-            "replay_run_id": replayed_done.run_id,
-            "replay_parent_id": replayed_done.parent_run_id,
-            "replay_forked_from_step": replayed_done.forked_from_step,
-            "replay_paused_status": replayed_paused.status,
-            "replay_final_status": replayed_done.status,
+            "recorded_replay_id": recorded.run_id,
+            "recorded_replay_spent_usd": recorded.spent_usd,
+            "fork_replay_id": replayed_done.run_id,
+            "fork_parent_id": replayed_done.parent_run_id,
+            "fork_paused_status": replayed_paused.status,
+            "fork_final_status": replayed_done.status,
             "a2a_tasks_recorded": len(store.list_a2a_tasks()),
             "traceval_exported": exported,
             "sandbox_backend": next(
@@ -120,15 +127,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json:
             print(json.dumps(summary, indent=2))
         else:
-            print("### aegis-harness v0.2.0 Demo Summary\n")
+            print("### aegis-harness v0.3.0 Demo Summary\n")
             for k, v in summary.items():
                 print(f"- **{k}:** `{v}`")
         return 0
 
     if args.command == "ui":
-        if args.host not in _LOOPBACK_HOSTS and not os.getenv("AEGIS_API_KEY"):
+        api_key = (os.getenv("AEGIS_API_KEY") or "").strip()
+        if args.host not in _LOOPBACK_HOSTS and not api_key:
             print(
-                f"ERROR: Refusing to bind non-loopback host {args.host!r} without AEGIS_API_KEY.",
+                f"ERROR: Refusing to bind non-loopback host {args.host!r} without "
+                "non-empty AEGIS_API_KEY.",
                 file=sys.stderr,
             )
             return 2
