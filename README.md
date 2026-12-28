@@ -1,6 +1,12 @@
 # aegis-harness
 
+[![CI](https://github.com/marisimondelossantos/aegis-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/marisimondelossantos/aegis-harness/actions/workflows/ci.yml)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
 Durable, sandboxed multi-agent runtime uniting **SQLite checkpoint/replay**, **native MCP + A2A protocols**, **human-in-the-loop (HITL) policy gates**, and an **offline Trace & Replay Observatory UI**.
+
+![Aegis Trace & Replay Observatory](docs/observatory.png)
 
 ## How the 4-Repo AI Systems Stack Composes
 
@@ -53,6 +59,33 @@ uv run aegis ui --host 127.0.0.1 --port 8787
 - **`infergate`:** Pass `OpenAICompatPlanner(base_url="http://127.0.0.1:8080/v1", model="auto")` to `AgentHarness`.
 - **`contextkit`:** Call `await bridge.call_stdio_tool("uv", ["--directory", "../contextkit", "run", "contextkit", "serve-mcp"], "assemble_context", {"query": "..."})`.
 - **`traceval`:** Call `store.export_traceval_jsonl(run_ids, "out/traces.jsonl")` or hit `GET /api/runs/{run_id}/traceval`.
+
+## Verified 4-Repo Full-Stack Integration
+
+`examples/full_stack_demo.py` runs continuously in GitHub Actions CI (`integration` job), wiring all four real packages together in one live flow: **`contextkit`** (stdio MCP server) → **`infergate`** (ephemeral FastAPI OpenAI-compatible proxy with OTel spans) → **`aegis-harness`** (`OpenAICompatPlanner` + A2A delegation + durable checkpoints) → **`traceval`** (trajectory grading + ChatML SFT export).
+
+```bash
+uv run \
+  --with "git+https://github.com/marisimondelossantos/contextkit" \
+  --with "git+https://github.com/marisimondelossantos/infergate" \
+  --with "git+https://github.com/marisimondelossantos/traceval" \
+  python examples/full_stack_demo.py
+```
+
+Verified output (Windows / Python `3.12.16`):
+
+```json
+{
+  "contextkit_mcp_tokens": 44,
+  "infergate_completed_requests": 1,
+  "infergate_cost_saved_pct": 0.0,
+  "aegis_status": "DONE",
+  "aegis_a2a_tasks": 1,
+  "traceval_pass_rate": 1.0,
+  "traceval_avg_score": 1.0,
+  "sft_exported": 1
+}
+```
 
 ## Verified Demo Output (`uv run aegis demo`)
 

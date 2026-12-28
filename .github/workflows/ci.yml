@@ -16,7 +16,25 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - run: uv sync
-      - run: uv run ruff check src tests
+      - run: uv run ruff check src tests examples
       - run: uv run mypy src
+      - run: docker pull python:3.12-slim
       - run: uv run pytest -v
       - run: uv run aegis demo
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync
+      - name: Run live 4-repo full-stack integration (contextkit + infergate + aegis + traceval)
+        run: >-
+          uv run
+          --with "git+https://github.com/marisimondelossantos/contextkit"
+          --with "git+https://github.com/marisimondelossantos/infergate"
+          --with "git+https://github.com/marisimondelossantos/traceval"
+          python examples/full_stack_demo.py

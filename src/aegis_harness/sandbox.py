@@ -79,6 +79,8 @@ class SandboxExecutor:
             "--network",
             "none",
             "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=16m",
             "--memory",
             f"{memory_mb}m",
             "--cpus",
