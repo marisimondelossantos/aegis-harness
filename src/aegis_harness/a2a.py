@@ -73,10 +73,7 @@ class A2AService:
         return self.card
 
     def submit_task(self, request: A2ATaskRequest) -> A2ATask:
-        # Reject caller-supplied task_id collisions so existing records are never overwritten.
-        if request.task_id and self.store.get_a2a_task(request.task_id) is not None:
-            raise ValueError(f"A2A task_id already exists: {request.task_id!r}")
-
+        # Atomic INSERT prevents concurrent duplicate task_id races from overwriting records.
         now = time.time()
         task = A2ATask(
             task_id=request.task_id or f"a2a-{uuid.uuid4().hex[:10]}",
@@ -86,43 +83,59 @@ class A2AService:
             created_at=now,
             updated_at=now,
         )
-        self.store.save_a2a_task(task)
+        self.store.create_a2a_task(task)
 
-        task.state = "working"
-        task.updated_at = time.time()
-        self.store.save_a2a_task(task)
+        working = self.store.transition_a2a_task(
+            task.task_id, expected_states=("submitted",), new_state="working"
+        )
+        if working is None:
+            current = self.store.get_a2a_task(task.task_id)
+            return current if current is not None else task
 
         fn = self._skills.get(request.skill)
         if fn is None:
-            task.state = "failed"
-            task.error = f"Unknown A2A skill: {request.skill!r}"
-            task.updated_at = time.time()
-            self.store.save_a2a_task(task)
-            return task
+            failed = self.store.transition_a2a_task(
+                task.task_id,
+                expected_states=("working",),
+                new_state="failed",
+                error=f"Unknown A2A skill: {request.skill!r}",
+            )
+            current = failed if failed is not None else self.store.get_a2a_task(task.task_id)
+            return current if current is not None else working
 
         try:
-            task.artifact = fn(request.prompt, request.metadata)
-            task.state = "completed"
+            artifact = fn(request.prompt, request.metadata)
+            finished = self.store.transition_a2a_task(
+                task.task_id,
+                expected_states=("working",),
+                new_state="completed",
+                artifact=artifact,
+            )
         except Exception as exc:
-            task.state = "failed"
-            task.error = str(exc)
-        task.updated_at = time.time()
-        self.store.save_a2a_task(task)
-        return task
+            finished = self.store.transition_a2a_task(
+                task.task_id,
+                expected_states=("working",),
+                new_state="failed",
+                error=str(exc),
+            )
+        if finished is not None:
+            return finished
+        current = self.store.get_a2a_task(task.task_id)
+        return current if current is not None else working
 
     def get_task(self, task_id: str) -> A2ATask | None:
         return self.store.get_a2a_task(task_id)
 
     def cancel_task(self, task_id: str) -> A2ATask | None:
+        canceled = self.store.transition_a2a_task(
+            task_id, expected_states=("submitted", "working"), new_state="canceled"
+        )
+        if canceled is not None:
+            return canceled
         task = self.store.get_a2a_task(task_id)
         if task is None:
             return None
-        if task.state in {"completed", "failed", "canceled"}:
-            raise ValueError(f"Cannot cancel A2A task in terminal state {task.state!r}.")
-        task.state = "canceled"
-        task.updated_at = time.time()
-        self.store.save_a2a_task(task)
-        return task
+        raise ValueError(f"Cannot cancel A2A task in terminal state {task.state!r}.")
 
 
 def build_default_a2a_service(
@@ -132,7 +145,7 @@ def build_default_a2a_service(
     card = AgentCard(
         name="aegis-specialist",
         description="A2A specialist agent for evidence synthesis, code audits, and checks.",
-        version="0.3.0",
+        version="0.4.0",
         url=base_url,
         skills=[
             AgentSkill(

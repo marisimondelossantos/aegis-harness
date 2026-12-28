@@ -22,9 +22,11 @@ from aegis_harness.models import (
     CostPolicy,
     PendingApproval,
     PlannedAction,
+    ReconciliationResolution,
     RunStatus,
     StepEvent,
 )
+from aegis_harness.redaction import SecretResolver, resolve_secret_refs
 from aegis_harness.sandbox import SandboxExecutor
 from aegis_harness.state import CheckpointStore
 
@@ -212,6 +214,7 @@ class AgentHarness:
         sandbox: SandboxExecutor | None = None,
         hitl_policy: HITLPolicy | None = None,
         cost_policy: CostPolicy | None = None,
+        secret_resolver: SecretResolver | None = None,
         allow_unsafe_subprocess: bool = False,
         allow_policy_bypass: bool = False,
     ) -> None:
@@ -227,6 +230,7 @@ class AgentHarness:
         self.sandbox = sandbox or SandboxExecutor()
         self.hitl = hitl_policy or HITLPolicy()
         self.cost_policy = cost_policy or CostPolicy()
+        self.secret_resolver = secret_resolver
         self.allow_unsafe_subprocess = allow_unsafe_subprocess
         self._allow_policy_bypass = allow_policy_bypass
         self._run_locks: dict[str, asyncio.Lock] = {}
@@ -275,62 +279,22 @@ class AgentHarness:
             if run.status == "FAILED" and retry_failed:
                 run.error = None
 
-            # 1. Explicit HITL_WAIT approval/denial using atomic DB CAS.
+            # 1. Explicit HITL_WAIT approval/denial in one atomic cross-process CAS tx.
             if run.status == "HITL_WAIT" and run.pending_approval is not None:
                 if approve is None:
                     return run
-                claimed = self.store.claim_hitl_approval(run_id)
-                if claimed is None:
-                    raise RuntimeError(f"Approval for run {run_id!r} was already processed.")
-                run, approval = claimed
-                active_intent = self.store.get_active_intent(run_id)
-                approval.reviewer_note = reviewer_note
-
-                if not approve:
-                    approval.status = "denied"
-                    run.status = "FAILED"
-                    run.error = f"Denied by operator: {reviewer_note or approval.reason}"
-                    run.pending_approval = approval
-                    if active_intent is not None:
-                        active_intent.lifecycle = "FAILED"
-                        active_intent.error = run.error
-                    ev = StepEvent(
-                        step_index=run.current_step,
-                        state="FAILED",
-                        event_kind="approval_decision",
-                        action_type=approval.action.action_type,
-                        target=approval.action.target,
-                        arguments=approval.action.arguments,
-                        error=run.error,
-                    )
-                    self.store.commit_step(run, ev, active_intent)
-                    return run
-
-                # Atomically commit APPROVED intent + ACT state + approval_decision BEFORE dispatch.
-                approval.status = "approved"
-                approved_action = approval.action
-                if active_intent is None:
-                    active_intent = ActionIntent(
-                        run_id=run.run_id,
-                        step_index=run.current_step,
-                        action=approved_action,
-                        idempotency_key=_idempotency_key(run, approved_action),
-                        lifecycle="APPROVED",
-                        reserved_cost_usd=self.cost_policy.reserve_usd(approved_action),
-                    )
-                else:
-                    active_intent.lifecycle = "APPROVED"
-                dec_ev = StepEvent(
-                    step_index=run.current_step,
-                    state="ACT",
-                    event_kind="approval_decision",
-                    action_type=approved_action.action_type,
-                    target=approved_action.target,
-                    arguments=approved_action.arguments,
-                    idempotency_key=active_intent.idempotency_key,
-                    output=f"Approved by operator: {reviewer_note or 'confirmed'}",
+                resolved = self.store.resolve_hitl_approval(
+                    run_id,
+                    approve=approve,
+                    reviewer_note=reviewer_note,
+                    reserved_cost_usd_fn=self.cost_policy.reserve_usd,
+                    idempotency_key_fn=_idempotency_key,
                 )
-                self.store.commit_step(run, dec_ev, active_intent)
+                if resolved is None:
+                    raise RuntimeError(f"Approval for run {run_id!r} was already processed.")
+                run, _approval, active_intent, _dec_ev = resolved
+                if not approve:
+                    return run
                 await self._execute_intent(run, active_intent)
                 if run.status in {"DONE", "FAILED"}:
                     return run
@@ -339,6 +303,41 @@ class AgentHarness:
             # 2. Recover any in-flight durable action intent after a crash.
             intent = self.store.get_active_intent(run_id)
             if intent is not None:
+                if intent.lifecycle == "PREPARED":
+                    pause_reason: str | None = None
+                    if not self._allow_policy_bypass:
+                        pause_reason = self.hitl.evaluate(
+                            intent.action,
+                            run.spent_usd,
+                            reserved_cost_usd=intent.reserved_cost_usd,
+                        )
+                    if intent.requires_approval or pause_reason is not None:
+                        reason = pause_reason or "Recovered PREPARED action requires approval."
+                        intent.requires_approval = True
+                        run.status = "HITL_WAIT"
+                        run.pending_approval = PendingApproval(
+                            run_id=run.run_id,
+                            step_index=intent.step_index,
+                            action=intent.action,
+                            reason=reason,
+                            kind="approval",
+                        )
+                        ev = StepEvent(
+                            step_index=intent.step_index,
+                            state="HITL_WAIT",
+                            event_kind="approval_request",
+                            action_type=intent.action.action_type,
+                            target=intent.action.target,
+                            arguments=intent.action.arguments,
+                            idempotency_key=intent.idempotency_key,
+                            output=f"Paused for HITL approval: {reason}",
+                        )
+                        self.store.commit_step(run, ev, intent)
+                        return run
+                    await self._execute_intent(run, intent)
+                    if run.status in {"DONE", "FAILED"}:
+                        return run
+                    return await self._drive(run)
                 if intent.lifecycle == "APPROVED":
                     # Crash after approval decision, before execution started -> safe to execute.
                     await self._execute_intent(run, intent)
@@ -352,7 +351,8 @@ class AgentHarness:
                         return run
                     return await self._drive(run)
                 if intent.lifecycle in {"EXECUTING", "UNKNOWN"}:
-                    # Side effect outcome is uncertain -> NEVER silently re-execute.
+                    # Side effect outcome is uncertain -> require explicit reconciliation,
+                    # NEVER generic approval / blind retry.
                     intent.lifecycle = "UNKNOWN"
                     reason = (
                         f"In-flight action {intent.action.action_type}:{intent.action.target} "
@@ -365,6 +365,7 @@ class AgentHarness:
                         step_index=intent.step_index,
                         action=intent.action,
                         reason=reason,
+                        kind="reconciliation",
                     )
                     ev = StepEvent(
                         step_index=intent.step_index,
@@ -380,6 +381,46 @@ class AgentHarness:
 
             run.status = "PLAN"
             self.store.save_run(run)
+            return await self._drive(run)
+
+    async def reconcile_run(
+        self,
+        run_id: str,
+        *,
+        resolution: ReconciliationResolution,
+        observed_output: str = "",
+        reviewer_note: str = "",
+    ) -> AgentRun:
+        """Explicitly reconcile an UNKNOWN action intent without blind re-execution."""
+        async with self._lock_for(run_id):
+            existing = self.store.get_run(run_id)
+            if existing is None:
+                raise KeyError(f"Unknown run_id: {run_id!r}")
+            active_intent = self.store.get_active_intent(run_id)
+            actual_cost = 0.0
+            if resolution == "confirmed_executed" and active_intent is not None:
+                act = active_intent.action
+                actual_cost = self.cost_policy.actual_usd(
+                    act, act.prompt_tokens, act.completion_tokens
+                )
+            reconciled = self.store.reconcile_unknown_intent(
+                run_id,
+                resolution=resolution,
+                observed_output=observed_output,
+                reviewer_note=reviewer_note,
+                actual_cost_usd=actual_cost,
+            )
+            if reconciled is None:
+                raise RuntimeError(f"Reconciliation for run {run_id!r} was already processed.")
+            run, intent, _dec_ev = reconciled
+            if resolution == "abort":
+                return run
+            if resolution == "confirmed_executed":
+                await self._verify_and_finalize(run, intent, observed_output, None)
+            else:
+                await self._execute_intent(run, intent)
+            if run.status in {"DONE", "FAILED"}:
+                return run
             return await self._drive(run)
 
     async def replay_from_step(
@@ -453,30 +494,33 @@ class AgentHarness:
             )
 
             # Policy evaluation & HITL pause (bypass disabled by default).
+            pause_reason: str | None = None
             if not self._allow_policy_bypass:
                 pause_reason = self.hitl.evaluate(
                     action, run.spent_usd, reserved_cost_usd=reserved
                 )
-                if pause_reason is not None:
-                    run.status = "HITL_WAIT"
-                    run.pending_approval = PendingApproval(
-                        run_id=run.run_id,
-                        step_index=run.current_step,
-                        action=action,
-                        reason=pause_reason,
-                    )
-                    ev = StepEvent(
-                        step_index=run.current_step,
-                        state="HITL_WAIT",
-                        event_kind="approval_request",
-                        action_type=action.action_type,
-                        target=action.target,
-                        arguments=action.arguments,
-                        idempotency_key=intent.idempotency_key,
-                        output=f"Paused for HITL approval: {pause_reason}",
-                    )
-                    self.store.commit_step(run, ev, intent)
-                    return run
+            intent.requires_approval = pause_reason is not None
+            if pause_reason is not None:
+                run.status = "HITL_WAIT"
+                run.pending_approval = PendingApproval(
+                    run_id=run.run_id,
+                    step_index=run.current_step,
+                    action=action,
+                    reason=pause_reason,
+                    kind="approval",
+                )
+                ev = StepEvent(
+                    step_index=run.current_step,
+                    state="HITL_WAIT",
+                    event_kind="approval_request",
+                    action_type=action.action_type,
+                    target=action.target,
+                    arguments=action.arguments,
+                    idempotency_key=intent.idempotency_key,
+                    output=f"Paused for HITL approval: {pause_reason}",
+                )
+                self.store.commit_step(run, ev, intent)
+                return run
 
             self.store.save_intent(intent)
             await self._execute_intent(run, intent)
@@ -526,9 +570,11 @@ class AgentHarness:
         error: str | None = None
 
         try:
+            # Resolve secret references transiently right before dispatch (never persisted).
+            exec_args = resolve_secret_refs(action.arguments, self.secret_resolver)
             if action.action_type in {"mcp", "tool"}:
                 raw_output = await asyncio.to_thread(
-                    self.mcp.call_local, action.target, action.arguments
+                    self.mcp.call_local, action.target, exec_args
                 )
                 display_output = raw_output
             elif action.action_type == "a2a":
@@ -537,7 +583,8 @@ class AgentHarness:
                 task = await self.delegate.submit_task(
                     A2ATaskRequest(
                         skill=action.target,
-                        prompt=str(action.arguments.get("prompt", run.prompt)),
+                        prompt=str(exec_args.get("prompt", run.prompt)),
+                        metadata={"idempotency_key": intent.idempotency_key},
                     )
                 )
                 if task.state != "completed":
@@ -545,7 +592,7 @@ class AgentHarness:
                 raw_output = task.artifact
                 display_output = f"[{task.task_id}:{task.state}] {raw_output}"
             elif action.action_type == "sandbox":
-                code = str(action.arguments.get("code", ""))
+                code = str(exec_args.get("code", ""))
                 sbx = await asyncio.to_thread(
                     self.sandbox.run_python,
                     code,

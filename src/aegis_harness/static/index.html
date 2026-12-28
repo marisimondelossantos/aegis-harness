@@ -38,7 +38,7 @@
 <body>
   <header>
     <h1>Aegis Trace &amp; Replay Observatory</h1>
-    <span class="muted">v0.3.0 · Action Intents · Recorded/Fork Replay · MCP + A2A</span>
+    <span class="muted">v0.4.0 · Action Intents · UNKNOWN Reconciliation · MCP + A2A</span>
   </header>
   <main>
     <aside>
@@ -152,13 +152,26 @@
       if (r.status === 'HITL_WAIT' && r.pending_approval) {
         const a = r.pending_approval;
         const hitl = el('div', { class: 'panel', style: 'border-color:var(--warn)' });
-        hitl.appendChild(el('div', { style: 'font-weight:600;color:var(--warn)' }, 'HITL Approval Required (Step ' + a.step_index + ')'));
-        hitl.appendChild(el('div', { class: 'muted' }, a.reason));
-        hitl.appendChild(el('pre', {}, JSON.stringify(a.action, null, 2)));
-        const btns = el('div', { class: 'row', style: 'margin-top:10px' });
-        btns.appendChild(el('button', { class: 'primary', 'data-action': 'approve', 'data-run-id': r.run_id }, 'Approve & Continue'));
-        btns.appendChild(el('button', { class: 'danger', 'data-action': 'deny', 'data-run-id': r.run_id }, 'Deny'));
-        hitl.appendChild(btns);
+        if (a.kind === 'reconciliation') {
+          hitl.style.borderColor = 'var(--bad)';
+          hitl.appendChild(el('div', { style: 'font-weight:600;color:var(--bad)' }, 'Reconciliation Required — UNKNOWN Outcome (Step ' + a.step_index + ')'));
+          hitl.appendChild(el('div', { class: 'muted' }, a.reason));
+          hitl.appendChild(el('pre', {}, JSON.stringify(a.action, null, 2)));
+          hitl.appendChild(el('input', { id: 'reconcile-out', placeholder: 'Observed output (for Confirmed Executed)', style: 'margin-top:8px' }));
+          const btns = el('div', { class: 'row', style: 'margin-top:10px' });
+          btns.appendChild(el('button', { class: 'primary', 'data-action': 'reconcile', 'data-resolution': 'confirmed_executed', 'data-run-id': r.run_id }, 'Confirmed Executed (Verify Only)'));
+          btns.appendChild(el('button', { 'data-action': 'reconcile', 'data-resolution': 'confirmed_not_executed', 'data-run-id': r.run_id }, 'Confirmed Not Executed (Retry Once)'));
+          btns.appendChild(el('button', { class: 'danger', 'data-action': 'reconcile', 'data-resolution': 'abort', 'data-run-id': r.run_id }, 'Abort Run'));
+          hitl.appendChild(btns);
+        } else {
+          hitl.appendChild(el('div', { style: 'font-weight:600;color:var(--warn)' }, 'HITL Approval Required (Step ' + a.step_index + ')'));
+          hitl.appendChild(el('div', { class: 'muted' }, a.reason));
+          hitl.appendChild(el('pre', {}, JSON.stringify(a.action, null, 2)));
+          const btns = el('div', { class: 'row', style: 'margin-top:10px' });
+          btns.appendChild(el('button', { class: 'primary', 'data-action': 'approve', 'data-run-id': r.run_id }, 'Approve & Continue'));
+          btns.appendChild(el('button', { class: 'danger', 'data-action': 'deny', 'data-run-id': r.run_id }, 'Deny'));
+          hitl.appendChild(btns);
+        }
         detail.appendChild(hitl);
       }
 
@@ -216,6 +229,16 @@
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ approve: action === 'approve', note: 'Reviewed in Observatory UI' }),
+          });
+          await load();
+        } else if (action === 'reconcile' && runId) {
+          const resolution = target.getAttribute('data-resolution');
+          const outInput = document.getElementById('reconcile-out');
+          const observed_output = outInput ? outInput.value : '';
+          await api('/api/runs/' + encodeURIComponent(runId) + '/reconcile', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ resolution, observed_output, note: 'Reconciled in Observatory UI' }),
           });
           await load();
         } else if ((action === 'replay-recorded' || action === 'replay-fork') && runId) {

@@ -14,7 +14,7 @@ from aegis_harness.ui import create_app
 
 @pytest.mark.anyio
 async def test_mcp_allowlist_and_live_stdio_roundtrip(tmp_path: Path) -> None:
-    bridge = MCPBridge(allowlist={"echo_note"})
+    bridge = MCPBridge(allowlist={"echo_note"}, allowed_commands={sys.executable})
     with pytest.raises(PermissionError):
         bridge.call_local("context_search", {"query": "blocked"})
 

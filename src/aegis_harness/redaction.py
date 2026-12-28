@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
+
+SecretResolver = Callable[[str], str]
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
@@ -34,4 +37,25 @@ def redact_obj(value: Any) -> Any:
         return [redact_obj(v) for v in value]
     if isinstance(value, tuple):
         return [redact_obj(v) for v in value]
+    return value
+
+
+def resolve_secret_refs(value: Any, resolver: SecretResolver | None) -> Any:
+    """Resolve {'$secret_ref': 'name'} placeholders at execution time only."""
+    if isinstance(value, dict):
+        if (
+            len(value) == 1
+            and "$secret_ref" in value
+            and isinstance(value["$secret_ref"], str)
+            and value["$secret_ref"].strip()
+        ):
+            name = value["$secret_ref"].strip()
+            if resolver is None:
+                raise KeyError(f"No secret_resolver configured for secret ref {name!r}.")
+            return resolver(name)
+        return {k: resolve_secret_refs(v, resolver) for k, v in value.items()}
+    if isinstance(value, list):
+        return [resolve_secret_refs(v, resolver) for v in value]
+    if isinstance(value, tuple):
+        return tuple(resolve_secret_refs(v, resolver) for v in value)
     return value

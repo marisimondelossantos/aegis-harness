@@ -28,6 +28,12 @@ IntentLifecycle = Literal[
     "UNKNOWN",
 ]
 ReplayMode = Literal["recorded", "fork"]
+ApprovalKind = Literal["approval", "reconciliation"]
+ReconciliationResolution = Literal[
+    "confirmed_executed",
+    "confirmed_not_executed",
+    "abort",
+]
 A2ATaskState = Literal["submitted", "working", "completed", "failed", "canceled"]
 
 
@@ -98,6 +104,7 @@ class ActionIntent(BaseModel):
     action: PlannedAction
     idempotency_key: str
     lifecycle: IntentLifecycle = "PREPARED"
+    requires_approval: bool = False
     reserved_cost_usd: float = Field(default=0.0, ge=0.0)
     output: str = ""
     error: str | None = None
@@ -128,13 +135,16 @@ class StepEvent(BaseModel):
 
 
 class PendingApproval(BaseModel):
-    """Human-in-the-loop pause record awaiting explicit approve/deny decision."""
+    """Human-in-the-loop pause record awaiting explicit approve/deny or reconciliation."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     approval_id: str = Field(default_factory=lambda: f"apr-{uuid.uuid4().hex[:8]}")
     run_id: str
     step_index: int
     action: PlannedAction
     reason: str
+    kind: ApprovalKind = "approval"
     status: Literal["pending", "approved", "denied"] = "pending"
     reviewer_note: str = ""
 
@@ -189,7 +199,7 @@ class AgentCard(BaseModel):
 
     name: str
     description: str
-    version: str = "0.3.0"
+    version: str = "0.4.0"
     url: str = "http://127.0.0.1:8787"
     capabilities: dict[str, bool] = Field(default_factory=lambda: {"streaming": False})
     skills: list[AgentSkill] = Field(default_factory=list)

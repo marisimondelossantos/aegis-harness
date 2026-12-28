@@ -11,7 +11,7 @@ from aegis_harness.a2a import (
 from aegis_harness.hitl import HITLPolicy
 from aegis_harness.mcp_bridge import MCPBridge
 from aegis_harness.models import CostPolicy
-from aegis_harness.redaction import redact_obj, redact_secrets
+from aegis_harness.redaction import SecretResolver, redact_obj, redact_secrets, resolve_secret_refs
 from aegis_harness.runner import AgentHarness, MockPlanner, OpenAICompatPlanner, Planner
 from aegis_harness.sandbox import SandboxExecutor, SandboxUnavailableError
 from aegis_harness.state import CheckpointStore
@@ -33,8 +33,10 @@ __all__ = [
     "RemoteA2ADelegate",
     "SandboxExecutor",
     "SandboxUnavailableError",
+    "SecretResolver",
     "build_default_a2a_service",
     "create_app",
     "redact_obj",
     "redact_secrets",
+    "resolve_secret_refs",
 ]

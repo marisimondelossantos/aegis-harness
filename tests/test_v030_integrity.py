@@ -379,7 +379,7 @@ async def test_mcp_fail_closed_is_error_timeout_and_cap(tmp_path: Path) -> None:
         "mcp.run(transport='stdio')\n",
         encoding="utf-8",
     )
-    bridge = MCPBridge(allowlist={"fail_tool", "big_tool"})
+    bridge = MCPBridge(allowlist={"fail_tool", "big_tool"}, allowed_commands={sys.executable})
     with pytest.raises(RuntimeError, match="isError|returned error"):
         await bridge.call_stdio_tool(sys.executable, [str(script)], "fail_tool", {})
     big = await bridge.call_stdio_tool(sys.executable, [str(script)], "big_tool", {})
@@ -478,4 +478,4 @@ async def test_remote_a2a_polling_conflict_and_escape() -> None:
         assert tv["steps"][0]["prompt_tokens"] == 111
         assert tv["steps"][0]["completion_tokens"] == 44
         assert tv["abstained"] is False
-        assert a2a.get_card().version == "0.3.0"
+        assert a2a.get_card().version == "0.4.0"

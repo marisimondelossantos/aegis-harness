@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
@@ -17,7 +18,7 @@ from pydantic import BaseModel, Field
 from aegis_harness.a2a import build_default_a2a_service
 from aegis_harness.hitl import HITLPolicy
 from aegis_harness.mcp_bridge import MCPBridge
-from aegis_harness.models import A2ATaskRequest, CostPolicy, ReplayMode
+from aegis_harness.models import A2ATaskRequest, CostPolicy, ReconciliationResolution, ReplayMode
 from aegis_harness.runner import AgentHarness, Planner
 from aegis_harness.state import CheckpointStore
 
@@ -42,6 +43,12 @@ class StartRunBody(BaseModel):
 
 class ApprovalBody(BaseModel):
     approve: bool
+    note: str = Field(default="", max_length=1000)
+
+
+class ReconcileBody(BaseModel):
+    resolution: ReconciliationResolution
+    observed_output: str = Field(default="", max_length=16_000)
     note: str = Field(default="", max_length=1000)
 
 
@@ -200,7 +207,7 @@ def create_app(
         yield
         store.close()
 
-    app = FastAPI(title="aegis-harness", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="aegis-harness", version="0.4.0", lifespan=lifespan)
     app.add_middleware(
         _SecurityASGIMiddleware,
         api_key=resolved_key,
@@ -218,7 +225,8 @@ def create_app(
     @app.post("/a2a/tasks")
     async def create_a2a_task(body: A2ATaskRequest) -> dict[str, Any]:
         try:
-            return a2a.submit_task(body).model_dump()
+            task = await asyncio.to_thread(a2a.submit_task, body)
+            return task.model_dump()
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -276,7 +284,22 @@ def create_app(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return run.model_dump()
+
+    @app.post("/api/runs/{run_id}/reconcile")
+    async def reconcile_run(run_id: str, body: ReconcileBody) -> dict[str, Any]:
+        try:
+            run = await harness.reconcile_run(
+                run_id,
+                resolution=body.resolution,
+                observed_output=body.observed_output,
+                reviewer_note=body.note,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return run.model_dump()
 

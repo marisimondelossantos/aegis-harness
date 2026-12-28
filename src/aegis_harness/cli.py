@@ -127,7 +127,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json:
             print(json.dumps(summary, indent=2))
         else:
-            print("### aegis-harness v0.3.0 Demo Summary\n")
+            print("### aegis-harness v0.4.0 Demo Summary\n")
             for k, v in summary.items():
                 print(f"- **{k}:** `{v}`")
         return 0

@@ -141,7 +141,10 @@ async def run_full_stack() -> dict[str, Any]:
             def _mcp_wrapper(args: dict[str, Any]) -> str:
                 nonlocal assembled_tokens
                 raw = asyncio.run(
-                    MCPBridge(allowlist={"assemble_context"}).call_stdio_tool(
+                    MCPBridge(
+                        allowlist={"assemble_context"},
+                        allowed_commands={sys.executable},
+                    ).call_stdio_tool(
                         sys.executable,
                         [
                             "-m",
