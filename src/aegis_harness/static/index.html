@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Aegis Trace & Replay Observatory</title>
+  <style>
+    :root {
+      --bg: #0c0f14; --panel: #141923; --border: #232b3b; --text: #e6ebf5;
+      --muted: #8b98b2; --accent: #58a6ff; --ok: #3fb950; --warn: #d29922; --bad: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 14px/1.5 system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    header { padding: 14px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+    h1 { margin: 0; font-size: 16px; letter-spacing: 0.2px; }
+    main { display: grid; grid-template-columns: 320px 1fr; min-height: calc(100vh - 53px); }
+    aside { border-right: 1px solid var(--border); padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+    section { padding: 18px 22px; overflow: auto; }
+    input, button { font: inherit; border-radius: 6px; border: 1px solid var(--border); }
+    input { width: 100%; background: var(--bg); color: var(--text); padding: 8px 10px; }
+    button { background: var(--panel); color: var(--text); padding: 6px 10px; cursor: pointer; }
+    button.primary { background: #1f6feb; border-color: #388bfd; }
+    button.danger { background: #8e2420; border-color: var(--bad); }
+    button:hover { filter: brightness(1.1); }
+    .run-card { padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); cursor: pointer; }
+    .run-card.active { border-color: var(--accent); }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+    .DONE { background: rgba(63,185,80,.18); color: var(--ok); }
+    .HITL_WAIT { background: rgba(210,153,34,.2); color: var(--warn); }
+    .FAILED { background: rgba(248,81,73,.2); color: var(--bad); }
+    .PLAN, .ACT, .VERIFY { background: rgba(88,166,255,.18); color: var(--accent); }
+    .panel { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); padding: 14px; margin-bottom: 14px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    pre { margin: 8px 0 0; padding: 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; overflow: auto; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Aegis Trace &amp; Replay Observatory</h1>
+    <span class="muted">Offline local UI · Durable SQLite · MCP + A2A + HITL</span>
+  </header>
+  <main>
+    <aside>
+      <div class="panel">
+        <div style="margin-bottom:8px;font-weight:600">Launch Run</div>
+        <input id="prompt" value="Verify contextkit token savings and summarize policy" />
+        <div class="row" style="margin-top:8px">
+          <button class="primary" onclick="startRun(false)">Start (HITL)</button>
+          <button onclick="startRun(true)">Auto-approve</button>
+        </div>
+      </div>
+      <div style="font-weight:600">Runs</div>
+      <div id="runs" style="display:flex;flex-direction:column;gap:8px"></div>
+      <div class="panel" style="margin-top:auto">
+        <div style="font-weight:600;margin-bottom:6px">A2A Agent Card</div>
+        <pre id="card" style="max-height:160px">loading…</pre>
+      </div>
+    </aside>
+    <section id="detail"><p class="muted">Select or launch a run to inspect its trace.</p></section>
+  </main>
+  <script>
+    let selectedId = null;
+    async function api(url, opts) {
+      const r = await fetch(url, opts);
+      if (!r.ok) throw new Error(await r.text());
+      return r.json();
+    }
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+    }
+    async function load() {
+      const [runs, card] = await Promise.all([api('/api/runs'), api('/.well-known/agent.json')]);
+      document.getElementById('card').textContent = JSON.stringify({name: card.name, skills: card.skills.map(s => s.id)}, null, 2);
+      const list = document.getElementById('runs');
+      list.innerHTML = '';
+      if (!selectedId && runs.length) selectedId = runs[0].run_id;
+      for (const r of runs) {
+        const div = document.createElement('div');
+        div.className = 'run-card' + (r.run_id === selectedId ? ' active' : '');
+        div.onclick = () => { selectedId = r.run_id; load(); };
+        div.innerHTML = `<div class="row" style="justify-content:space-between"><code>${esc(r.run_id)}</code><span class="badge ${r.status}">${esc(r.status)}</span></div><div class="muted" style="margin-top:4px">${esc(r.prompt.slice(0,55))}</div>`;
+        list.appendChild(div);
+      }
+      if (selectedId) {
+        const run = await api('/api/runs/' + selectedId);
+        renderDetail(run);
+      }
+    }
+    function renderDetail(r) {
+      let hitlHtml = '';
+      if (r.status === 'HITL_WAIT' && r.pending_approval) {
+        const a = r.pending_approval;
+        hitlHtml = `<div class="panel" style="border-color:var(--warn)">
+          <div style="font-weight:600;color:var(--warn)">HITL Approval Required (Step ${a.step_index})</div>
+          <div class="muted">${esc(a.reason)}</div>
+          <pre>${esc(JSON.stringify(a.action, null, 2))}</pre>
+          <div class="row" style="margin-top:10px">
+            <button class="primary" onclick="decide('${r.run_id}', true)">Approve &amp; Continue</button>
+            <button class="danger" onclick="decide('${r.run_id}', false)">Deny</button>
+          </div>
+        </div>`;
+      }
+      const eventsHtml = r.events.map(e => `<div class="panel">
+        <div class="row" style="justify-content:space-between">
+          <div><strong>Step ${e.step_index}</strong> · <code>${esc(e.action_type)}${e.target ? ':' + esc(e.target) : ''}</code> <span class="badge ${e.state}">${esc(e.state)}</span></div>
+          <div class="row">
+            <span class="muted">${e.tokens} tok · $${e.cost_usd.toFixed(4)} · ${e.latency_ms.toFixed(1)} ms</span>
+            <button onclick="replay('${r.run_id}', ${e.step_index})">Replay from ${e.step_index}</button>
+          </div>
+        </div>
+        ${e.output ? `<pre>${esc(e.output)}</pre>` : ''}
+        ${e.error ? `<pre style="color:var(--bad)">${esc(e.error)}</pre>` : ''}
+      </div>`).join('');
+      const forkInfo = r.parent_run_id ? `<span class="muted"> · forked from <code>${esc(r.parent_run_id)}</code>@${r.forked_from_step}</span>` : '';
+      document.getElementById('detail').innerHTML = `
+        <div class="row" style="justify-content:space-between;margin-bottom:14px">
+          <div><strong style="font-size:16px">${esc(r.run_id)}</strong> <span class="badge ${r.status}">${esc(r.status)}</span>${forkInfo}<div class="muted">${esc(r.prompt)}</div></div>
+          <button onclick="showTraceval('${r.run_id}')">Preview traceval JSON</button>
+        </div>
+        ${hitlHtml}
+        ${eventsHtml || '<p class="muted">No events recorded yet.</p>'}
+        <div id="tv-box"></div>
+      `;
+    }
+    async function startRun(auto) {
+      const prompt = document.getElementById('prompt').value.trim();
+      if (!prompt) return;
+      const run = await api('/api/runs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({prompt, auto_approve:auto})});
+      selectedId = run.run_id;
+      await load();
+    }
+    async function decide(id, approve) {
+      await api('/api/runs/' + id + '/approve', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({approve, note:'Reviewed in Observatory UI'})});
+      await load();
+    }
+    async function replay(id, step) {
+      const child = await api('/api/runs/' + id + '/replay', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({from_step:step, auto_approve:true})});
+      selectedId = child.run_id;
+      await load();
+    }
+    async function showTraceval(id) {
+      const tv = await api('/api/runs/' + id + '/traceval');
+      document.getElementById('tv-box').innerHTML = `<div class="panel"><strong>traceval Trajectory Export</strong><pre>${esc(JSON.stringify(tv, null, 2))}</pre></div>`;
+    }
+    load();
+  </script>
+</body>
+</html>
