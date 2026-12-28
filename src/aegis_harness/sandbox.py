@@ -172,13 +172,17 @@ class SandboxExecutor:
             return self._docker_available
         try:
             proc = subprocess.run(
-                ["docker", "info", "--format", "{{.ServerVersion}}"],
+                ["docker", "info", "--format", "{{.OSType}}"],
                 capture_output=True,
                 text=True,
                 timeout=3.0,
                 check=False,
             )
-            self._docker_available = proc.returncode == 0
+            # Require Linux containers because hardened flags (--read-only, --cap-drop, --user)
+            # are Linux-only; Windows container daemons return exit 125.
+            self._docker_available = (
+                proc.returncode == 0 and proc.stdout.strip().lower() == "linux"
+            )
         except (OSError, subprocess.TimeoutExpired):
             self._docker_available = False
         self._docker_checked_at = now
