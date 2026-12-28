@@ -1,14 +1,16 @@
-"""FastAPI backend serving A2A endpoints, Harness REST API, and offline Trace Observatory UI."""
+"""Hardened FastAPI backend with Bearer auth, request size caps, A2A, and Observatory UI."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import hmac
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from aegis_harness.a2a import build_default_a2a_service
@@ -19,22 +21,21 @@ from aegis_harness.runner import AgentHarness, Planner
 from aegis_harness.state import CheckpointStore
 
 _STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
+_PROTECTED_PREFIXES = ("/api/", "/a2a/")
 
 
 class StartRunBody(BaseModel):
-    prompt: str = Field(min_length=1)
-    task_id: str | None = None
-    auto_approve: bool = False
+    prompt: str = Field(min_length=1, max_length=8000)
+    task_id: str | None = Field(default=None, max_length=120)
 
 
 class ApprovalBody(BaseModel):
     approve: bool
-    note: str = ""
+    note: str = Field(default="", max_length=1000)
 
 
 class ReplayBody(BaseModel):
     from_step: int = Field(ge=0)
-    auto_approve: bool = False
 
 
 def create_app(
@@ -42,9 +43,13 @@ def create_app(
     db_path: Path | str = ":memory:",
     planner: Planner | None = None,
     hitl_policy: HITLPolicy | None = None,
+    api_key: str | None = None,
+    max_body_bytes: int = 65_536,
+    allow_unsafe_subprocess: bool = False,
     seed_demo: bool = False,
 ) -> FastAPI:
-    """Create FastAPI app hosting A2A specialist routes, Harness API, and Observatory UI."""
+    """Create FastAPI app hosting A2A routes, Harness API, and offline Observatory UI."""
+    resolved_key = api_key if api_key is not None else os.getenv("AEGIS_API_KEY")
     store = CheckpointStore(db_path)
     a2a = build_default_a2a_service(store)
     mcp = MCPBridge(allowlist={"context_search"})
@@ -54,6 +59,7 @@ def create_app(
         mcp_bridge=mcp,
         a2a_service=a2a,
         hitl_policy=hitl_policy,
+        allow_unsafe_subprocess=allow_unsafe_subprocess,
     )
 
     @asynccontextmanager
@@ -62,15 +68,46 @@ def create_app(
             await harness.start_run(
                 "Verify contextkit token savings and summarize policy",
                 task_id="seed-demo",
-                auto_approve=False,
             )
         yield
         store.close()
 
-    app = FastAPI(title="aegis-harness", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="aegis-harness", version="0.2.0", lifespan=lifespan)
     app.state.store = store
     app.state.harness = harness
     app.state.a2a = a2a
+
+    @app.middleware("http")
+    async def security_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        # Enforce max request payload size before body parsing.
+        content_len = request.headers.get("content-length")
+        if content_len and content_len.isdigit() and int(content_len) > max_body_bytes:
+            return JSONResponse(
+                status_code=413,
+                content={"error": f"Request body exceeds {max_body_bytes} bytes limit."},
+            )
+        if request.method in {"POST", "PUT", "PATCH"}:
+            body = await request.body()
+            if len(body) > max_body_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={"error": f"Request body exceeds {max_body_bytes} bytes limit."},
+                )
+
+        # Enforce constant-time Bearer token auth on API & A2A routes when api_key is configured.
+        if resolved_key and request.url.path.startswith(_PROTECTED_PREFIXES):
+            auth_header = request.headers.get("authorization", "")
+            expected = f"Bearer {resolved_key}"
+            if not hmac.compare_digest(auth_header, expected):
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": "Missing or invalid Bearer token."},
+                )
+
+        return await call_next(request)
 
     # ---- A2A Protocol Endpoints ----
     @app.get("/.well-known/agent.json")
@@ -100,6 +137,8 @@ def create_app(
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
+            "version": "0.2.0",
+            "auth_enabled": bool(resolved_key),
             "runs": len(store.list_runs(limit=200)),
             "a2a_tasks": len(store.list_a2a_tasks(limit=200)),
         }
@@ -110,9 +149,7 @@ def create_app(
 
     @app.post("/api/runs")
     async def start_run(body: StartRunBody) -> dict[str, Any]:
-        run = await harness.start_run(
-            body.prompt, task_id=body.task_id, auto_approve=body.auto_approve
-        )
+        run = await harness.start_run(body.prompt, task_id=body.task_id)
         return run.model_dump()
 
     @app.get("/api/runs/{run_id}")
@@ -135,11 +172,11 @@ def create_app(
     @app.post("/api/runs/{run_id}/replay")
     async def replay_run(run_id: str, body: ReplayBody) -> dict[str, Any]:
         try:
-            run = await harness.replay_from_step(
-                run_id, body.from_step, auto_approve=body.auto_approve
-            )
+            run = await harness.replay_from_step(run_id, body.from_step)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return run.model_dump()
 
     @app.get("/api/runs/{run_id}/traceval")

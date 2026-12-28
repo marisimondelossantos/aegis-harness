@@ -8,21 +8,18 @@ from aegis_harness.ui import create_app
 
 @pytest.mark.anyio
 async def test_harness_api_hitl_approve_deny_replay_and_ui() -> None:
-    app = create_app(db_path=":memory:")
+    app = create_app(db_path=":memory:", allow_unsafe_subprocess=True)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://aegis.local") as client:
-        # Offline Observatory HTML serves cleanly.
+        # Offline hardened Observatory HTML has NO auto-approve button or inline onclick.
         home = await client.get("/")
         assert home.status_code == 200
         assert "Aegis Trace &amp; Replay Observatory" in home.text
+        assert "Auto-approve" not in home.text
+        assert "onclick=" not in home.text
 
         # Start run -> pauses in HITL_WAIT before sandbox execution.
-        r1 = (
-            await client.post(
-                "/api/runs",
-                json={"prompt": "Check savings", "auto_approve": False},
-            )
-        ).json()
+        r1 = (await client.post("/api/runs", json={"prompt": "Check savings"})).json()
         assert r1["status"] == "HITL_WAIT"
         assert r1["pending_approval"]["action"]["action_type"] == "sandbox"
 
@@ -36,20 +33,29 @@ async def test_harness_api_hitl_approve_deny_replay_and_ui() -> None:
         assert r1_done["status"] == "DONE"
         assert "ctx-sandbox-policy" in r1_done["citations"]
 
-        # Replay from step 1 into child run.
+        # Replay from step 1 MUST pause in HITL_WAIT again (never auto-approve!).
         child = (
             await client.post(
                 f"/api/runs/{r1['run_id']}/replay",
-                json={"from_step": 1, "auto_approve": True},
+                json={"from_step": 1},
             )
         ).json()
         assert child["parent_run_id"] == r1["run_id"]
-        assert child["status"] == "DONE"
+        assert child["status"] == "HITL_WAIT"
 
-        # traceval export endpoint returns valid trajectory JSON.
+        # Out-of-bounds from_step returns HTTP 400.
+        bad_replay = await client.post(
+            f"/api/runs/{r1['run_id']}/replay",
+            json={"from_step": 99},
+        )
+        assert bad_replay.status_code == 400
+
+        # traceval export excludes approval_request / approval_decision / verification events.
         tv = (await client.get(f"/api/runs/{r1['run_id']}/traceval")).json()
         assert tv["trace_id"] == r1["run_id"]
-        assert len(tv["steps"]) >= 3
+        assert len(tv["steps"]) == 3
+        names = [s["tool_calls"][0]["name"] for s in tv["steps"]]
+        assert names == ["mcp:context_search", "a2a:summarize_evidence", "sandbox:python"]
 
         # Deny branch -> terminates cleanly as FAILED.
         r2 = (await client.post("/api/runs", json={"prompt": "Deny test"})).json()

@@ -161,7 +161,6 @@ async def run_full_stack() -> dict[str, Any]:
                 run = await harness.start_run(
                     "How does RRF fuse BM25 and vector ranks?",
                     task_id="fullstack-01",
-                    auto_approve=True,
                 )
                 assert run.status == "DONE", f"Expected DONE, got {run.status}: {run.error}"
                 store.export_traceval_jsonl([run.run_id], exported_jsonl)

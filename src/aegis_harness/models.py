@@ -10,11 +10,19 @@ from pydantic import BaseModel, Field
 
 RunStatus = Literal["PLAN", "ACT", "VERIFY", "HITL_WAIT", "DONE", "FAILED"]
 ActionType = Literal["tool", "sandbox", "mcp", "a2a", "finish"]
+EventKind = Literal[
+    "tool_exec",
+    "approval_request",
+    "approval_decision",
+    "verification",
+    "completion",
+    "error",
+]
 A2ATaskState = Literal["submitted", "working", "completed", "failed", "canceled"]
 
 
 class PlannedAction(BaseModel):
-    """Single step decision returned by a planner."""
+    """Single step decision returned by a planner (proposal only — never authority)."""
 
     action_type: ActionType
     target: str = ""
@@ -23,18 +31,22 @@ class PlannedAction(BaseModel):
     final_answer: str = ""
     citations: list[str] = Field(default_factory=list)
     estimated_cost_usd: float = Field(default=0.0005, ge=0.0)
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
 
 
 class StepEvent(BaseModel):
-    """Immutable checkpointed event recorded for one step transition."""
+    """Immutable checkpointed event recorded for one state transition."""
 
     step_index: int
     state: RunStatus
+    event_kind: EventKind = "tool_exec"
     action_type: ActionType
     target: str = ""
     arguments: dict[str, Any] = Field(default_factory=dict)
     output: str = ""
     error: str | None = None
+    idempotency_key: str = ""
     tokens: int = 0
     cost_usd: float = 0.0
     latency_ms: float = 0.0
@@ -75,13 +87,14 @@ class AgentRun(BaseModel):
 
 
 class SandboxResult(BaseModel):
-    """Execution output returned by Docker or isolated subprocess sandbox."""
+    """Execution output returned by Docker or explicitly opted-in dev subprocess."""
 
     backend: Literal["docker", "subprocess"]
     exit_code: int
     stdout: str
     stderr: str
     timed_out: bool
+    truncated: bool = False
     latency_ms: float
 
 
@@ -98,7 +111,7 @@ class AgentCard(BaseModel):
 
     name: str
     description: str
-    version: str = "0.1.0"
+    version: str = "0.2.0"
     url: str = "http://127.0.0.1:8787"
     capabilities: dict[str, bool] = Field(default_factory=lambda: {"streaming": False})
     skills: list[AgentSkill] = Field(default_factory=list)

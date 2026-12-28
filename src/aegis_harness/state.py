@@ -1,4 +1,4 @@
-"""SQLite durable checkpoint store supporting crash resume, replay forks, and traceval export."""
+"""Atomic SQLite checkpoint store with foreign keys, replay bounds, and accurate traceval."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from aegis_harness.models import A2ATask, AgentRun, PendingApproval, StepEvent
 
 
 class CheckpointStore:
-    """Persistent WAL-mode SQLite store for agent runs, step events, and A2A tasks."""
+    """Persistent WAL-mode SQLite store with atomic state+event transactions."""
 
     def __init__(self, db_path: Path | str = ":memory:") -> None:
         self.db_path = Path(db_path)
@@ -21,6 +21,7 @@ class CheckpointStore:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON;")
         self._conn.executescript(
             """
             PRAGMA journal_mode=WAL;
@@ -47,16 +48,18 @@ class CheckpointStore:
                 run_id TEXT NOT NULL,
                 step_index INTEGER NOT NULL,
                 state TEXT NOT NULL,
+                event_kind TEXT NOT NULL DEFAULT 'tool_exec',
                 action_type TEXT NOT NULL,
                 target TEXT NOT NULL,
                 arguments_json TEXT NOT NULL,
                 output TEXT NOT NULL,
                 error TEXT,
+                idempotency_key TEXT NOT NULL DEFAULT '',
                 tokens INTEGER NOT NULL,
                 cost_usd REAL NOT NULL,
                 latency_ms REAL NOT NULL,
                 timestamp REAL NOT NULL,
-                FOREIGN KEY (run_id) REFERENCES runs(run_id)
+                FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, step_index);
             CREATE TABLE IF NOT EXISTS a2a_tasks (
@@ -71,6 +74,17 @@ class CheckpointStore:
             );
             """
         )
+        # Ensure older v0.1.0 DB files get the new columns cleanly if reopened.
+        # shortcut: minimal column check; add Alembic/migration versioning for multi-node schema.
+        cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(events)").fetchall()}
+        if "event_kind" not in cols:
+            self._conn.execute(
+                "ALTER TABLE events ADD COLUMN event_kind TEXT NOT NULL DEFAULT 'tool_exec'"
+            )
+        if "idempotency_key" not in cols:
+            self._conn.execute(
+                "ALTER TABLE events ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''"
+            )
         self._conn.commit()
 
     def close(self) -> None:
@@ -87,20 +101,37 @@ class CheckpointStore:
     ) -> None:
         self.close()
 
-    def save_run(self, run: AgentRun) -> None:
-        """Upsert run state snapshot without mutating historical event rows."""
+    def _upsert_run_sql(self, run: AgentRun) -> None:
         approval_json = (
             json.dumps(run.pending_approval.model_dump(), ensure_ascii=False)
             if run.pending_approval is not None
             else None
         )
+        # Use ON CONFLICT DO UPDATE (never INSERT OR REPLACE) so FK ON DELETE CASCADE
+        # never wipes historical events for this run_id.
         self._conn.execute(
             """
-            INSERT OR REPLACE INTO runs (
+            INSERT INTO runs (
                 run_id, task_id, prompt, status, current_step, max_steps, budget_usd,
                 spent_usd, total_tokens, final_answer, citations_json, error,
                 parent_run_id, forked_from_step, pending_approval_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                task_id=excluded.task_id,
+                prompt=excluded.prompt,
+                status=excluded.status,
+                current_step=excluded.current_step,
+                max_steps=excluded.max_steps,
+                budget_usd=excluded.budget_usd,
+                spent_usd=excluded.spent_usd,
+                total_tokens=excluded.total_tokens,
+                final_answer=excluded.final_answer,
+                citations_json=excluded.citations_json,
+                error=excluded.error,
+                parent_run_id=excluded.parent_run_id,
+                forked_from_step=excluded.forked_from_step,
+                pending_approval_json=excluded.pending_approval_json,
+                updated_at=unixepoch('now')
             """,
             (
                 run.run_id,
@@ -120,43 +151,64 @@ class CheckpointStore:
                 approval_json,
             ),
         )
-        self._conn.commit()
 
-    def append_event(self, run_id: str, event: StepEvent) -> None:
-        """Append one immutable step transition event."""
+    def _insert_event_sql(self, run_id: str, event: StepEvent) -> None:
         self._conn.execute(
             """
             INSERT INTO events (
-                run_id, step_index, state, action_type, target, arguments_json,
-                output, error, tokens, cost_usd, latency_ms, timestamp
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                run_id, step_index, state, event_kind, action_type, target,
+                arguments_json, output, error, idempotency_key, tokens,
+                cost_usd, latency_ms, timestamp
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
                 event.step_index,
                 event.state,
+                event.event_kind,
                 event.action_type,
                 event.target,
                 json.dumps(event.arguments, ensure_ascii=False),
                 event.output,
                 event.error,
+                event.idempotency_key,
                 event.tokens,
                 event.cost_usd,
                 event.latency_ms,
                 event.timestamp,
             ),
         )
-        self._conn.commit()
+
+    def commit_step(self, run: AgentRun, event: StepEvent | None = None) -> None:
+        """Atomically persist run snapshot and optional event inside one SQLite transaction."""
+        with self._conn:
+            self._upsert_run_sql(run)
+            if event is not None:
+                self._insert_event_sql(run.run_id, event)
+        if event is not None:
+            run.events.append(event)
+
+    def save_run(self, run: AgentRun) -> None:
+        """Persist run state snapshot atomically."""
+        with self._conn:
+            self._upsert_run_sql(run)
+
+    def append_event(self, run_id: str, event: StepEvent) -> None:
+        """Append one immutable step transition event."""
+        with self._conn:
+            self._insert_event_sql(run_id, event)
 
     def _row_to_event(self, row: sqlite3.Row) -> StepEvent:
         return StepEvent(
             step_index=int(row["step_index"]),
             state=row["state"],
+            event_kind=row["event_kind"],
             action_type=row["action_type"],
             target=str(row["target"]),
             arguments=json.loads(str(row["arguments_json"])),
             output=str(row["output"]),
             error=None if row["error"] is None else str(row["error"]),
+            idempotency_key=str(row["idempotency_key"]),
             tokens=int(row["tokens"]),
             cost_usd=float(row["cost_usd"]),
             latency_ms=float(row["latency_ms"]),
@@ -211,12 +263,16 @@ class CheckpointStore:
         return [self._row_to_run(r, include_events=True) for r in rows]
 
     def fork_run(self, source_run_id: str, from_step: int) -> AgentRun:
-        """Clone events < from_step into a new run ready for deterministic time-travel replay."""
-        if from_step < 0:
-            raise ValueError("from_step must be >= 0.")
+        """Clone events < from_step atomically into a new run; validates 0 <= from_step <= max."""
         source = self.get_run(source_run_id)
         if source is None:
             raise KeyError(f"Unknown run_id: {source_run_id!r}")
+        max_step = max((e.step_index for e in source.events), default=-1) + 1
+        if from_step < 0 or from_step > max_step:
+            raise ValueError(
+                f"from_step={from_step} out of bounds for run {source_run_id!r} "
+                f"(valid range: 0..{max_step})."
+            )
 
         kept_events = [e for e in source.events if e.step_index < from_step]
         spent = round(sum(e.cost_usd for e in kept_events), 6)
@@ -235,30 +291,31 @@ class CheckpointStore:
             forked_from_step=from_step,
             events=kept_events,
         )
-        self.save_run(forked)
-        for ev in kept_events:
-            self.append_event(forked.run_id, ev)
+        with self._conn:
+            self._upsert_run_sql(forked)
+            for ev in kept_events:
+                self._insert_event_sql(forked.run_id, ev)
         return forked
 
     def save_a2a_task(self, task: A2ATask) -> None:
-        self._conn.execute(
-            """
-            INSERT OR REPLACE INTO a2a_tasks
-                (task_id, skill, prompt, state, artifact, error, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                task.task_id,
-                task.skill,
-                task.prompt,
-                task.state,
-                task.artifact,
-                task.error,
-                task.created_at,
-                task.updated_at,
-            ),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO a2a_tasks
+                    (task_id, skill, prompt, state, artifact, error, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task.task_id,
+                    task.skill,
+                    task.prompt,
+                    task.state,
+                    task.artifact,
+                    task.error,
+                    task.created_at,
+                    task.updated_at,
+                ),
+            )
 
     def get_a2a_task(self, task_id: str) -> A2ATask | None:
         row = self._conn.execute(
@@ -297,12 +354,12 @@ class CheckpointStore:
 
     @staticmethod
     def to_traceval_dict(run: AgentRun) -> dict[str, Any]:
-        """Convert an AgentRun into a traceval-compatible AgentTrajectory JSON object."""
+        """Export only actual tool_exec events into traceval AgentTrajectory format."""
         steps: list[dict[str, Any]] = []
         total_latency = 0.0
         for ev in run.events:
             total_latency += ev.latency_ms
-            if ev.action_type == "finish":
+            if ev.event_kind != "tool_exec" or ev.action_type == "finish":
                 continue
             steps.append(
                 {

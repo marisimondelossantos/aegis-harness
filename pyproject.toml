@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aegis-harness"
-version = "0.1.0"
+version = "0.2.0"
 description = "Durable sandboxed multi-agent harness with SQLite checkpoint/replay, native MCP + A2A protocols, HITL policy gates, and offline Trace Observatory UI."
 readme = "README.md"
 license = { text = "MIT" }
