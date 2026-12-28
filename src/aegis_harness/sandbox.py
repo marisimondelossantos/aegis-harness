@@ -63,7 +63,9 @@ def _run_bounded(
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str, bool, bool]:
     """Run command while enforcing output caps during streaming (never post-capture)."""
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    creationflags = (
+        int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if os.name == "nt" else 0
+    )
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
